@@ -341,11 +341,15 @@ _EMPTY_RESULT_META = {
 def parse_tms_run_args(folder_name):
     """Derive TmsClient's <program> <testCaseId> args from a log folder name.
 
-    A run folder is named '<timestamp>_<TestCaseId>_<RESULT>', e.g.
-    '2026-07-31T01-45-50Z_UHR-4.2.1_5G_FAIL'. TmsClient wants the program name
-    separately from the case id:
+    Run folders embed a timestamp and a PASS/FAIL marker around the case id,
+    and their position varies, e.g.:
+        UHR-4.5.1_24G_2026-10-21T19-47-08_PASS   <- current WTS layout
+        2026-07-31T01-45-50Z_UHR-4.2.1_5G_FAIL
+        Jun-26-2026_UHR-4.2.1_5G_PASS
+    Those decorations are stripped wherever they appear, leaving just the case
+    id. TmsClient wants the program name separately from it:
 
-        TmsClient -d 4 -wfaStaffManualRun UHR UHR-4.2.1_5G
+        TmsClient -d 4 -wfaStaffManualRun UHR UHR-4.5.1_24G
 
     Returns {"program", "testCaseId"} or None when the name is not parseable.
     """
@@ -353,22 +357,28 @@ def parse_tms_run_args(folder_name):
     if not name:
         return None
 
-    # Drop the leading run timestamp, in whichever form the run folders use:
-    #   2026-07-31T01-45-50Z_  /  2026-07-31_  /  Jun-26-2026_
-    name = re.sub(
-        r'^(?:\d{4}-\d{2}-\d{2}[T_]\d{2}[-:]\d{2}[-:]\d{2}Z?'
-        r'|\d{4}-\d{2}-\d{2}'
-        r'|[A-Za-z]{3}-\d{1,2}-\d{4})_',
-        '', name, count=1
-    ).strip()
+    # Split into tokens and drop the decoration tokens. A date token may carry a
+    # time suffix ("2026-10-21T19-47-08") and the date itself may use either
+    # separators or named months ("Jun-26-2026"). PASS/FAIL is a token too.
+    ts_re = re.compile(
+        r'^(?:\d{4}[-_]\d{2}[-_]\d{2}'
+        r'|[A-Za-z]{3}-\d{1,2}-\d{4})'
+        r'(?:[T_]\d{2}[-:]\d{2}[-:]\d{2}Z?)?$'
+    )
+    kept = []
+    for tok in re.split(r'[_\s]+', name):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if ts_re.match(tok) or tok.upper() in ('PASS', 'FAIL'):
+            continue
+        kept.append(tok)
 
-    # Drop the trailing PASS/FAIL marker (with or without the separator, so a
-    # name that was only a timestamp plus marker does not survive as "FAIL").
-    name = re.sub(r'[_-]?(PASS|FAIL)$', '', name, flags=re.IGNORECASE).strip()
-    if not name:
+    if not kept:
         return None
+    name = '_'.join(kept)
 
-    # The program name is the prefix before the first '-': UHR-4.2.1_5G -> UHR.
+    # The program name is the prefix before the first '-': UHR-4.5.1_24G -> UHR.
     program = name.split('-', 1)[0].strip()
     if not program:
         return None

@@ -2669,15 +2669,23 @@ document.getElementById('analytics-tms-portal-btn').addEventListener('click', op
 // ==================== Manual TMS Upload ====================
 
 // Derive TmsClient's two args from a run folder name, mirroring the backend's
-// parse_tms_run_args: '<timestamp>_<TestCaseId>_<RESULT>' -> UHR + UHR-4.8.1_5G.
+// parse_tms_run_args. The timestamp / PASS-FAIL decorations move around between
+// layouts, so strip them wherever they appear and keep the case id:
+//   UHR-4.5.1_24G_2026-10-21T19-47-08_PASS -> UHR + UHR-4.5.1_24G
 function deriveTmsUploadArgs(folder) {
-    let name = (folder || '').trim();
-    name = name.replace(/^(?:\d{4}-\d{2}-\d{2}[T_]\d{2}[-:]\d{2}[-:]\d{2}Z?|\d{4}-\d{2}-\d{2}|[A-Za-z]{3}-\d{1,2}-\d{4})_/, '');
-    name = name.replace(/[_-]?(PASS|FAIL)$/i, '').trim();
+    const name = (folder || '').trim();
     if (!name) return null;
-    const program = name.split('-')[0].trim();
+
+    const tsRe = /^(?:\d{4}[-_]\d{2}[-_]\d{2}|[A-Za-z]{3}-\d{1,2}-\d{4})(?:[T_]\d{2}[-:]\d{2}[-:]\d{2}Z?)?$/;
+    const kept = name.split(/[_\s]+/)
+        .map(t => t.trim())
+        .filter(t => t && !tsRe.test(t) && !['PASS', 'FAIL'].includes(t.toUpperCase()));
+
+    if (kept.length === 0) return null;
+    const caseId = kept.join('_');
+    const program = caseId.split('-')[0].trim();
     if (!program) return null;
-    return { program: program, testCaseId: name };
+    return { program: program, testCaseId: caseId };
 }
 
 let tmsUploadTarget = null;
