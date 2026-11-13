@@ -41,6 +41,35 @@ const state = {
     overrideExcludeTestbeds: new Set()
 };
 
+// Console terminal state. Declared up here, next to `state`, and NOT further
+// down with the terminal functions: initApp() runs at the bottom of this file,
+// but a `const` declared after that call is still in its temporal dead zone, so
+// touching it from initApp() threw a ReferenceError and silently killed every
+// later init step (tab navigation, session/config loading).
+const terminal = {
+    term: null,
+    fitAddon: null,
+    ready: false,
+    // Absolute chunk index of the next event we expect from the server.
+    nextIndex: 0,
+    // Plain-text mirror, also kept client-side for Copy.
+    textLines: []
+};
+
+// WTS prints its own ANSI colours, but a handful of lines are ours; keep the
+// palette close to the app theme so the shell does not look foreign.
+const TERMINAL_THEME = {
+    background: '#07090e',
+    foreground: '#e2e8f0',
+    cursor: '#38bdf8',
+    selectionBackground: 'rgba(56, 189, 248, 0.3)',
+    black: '#1e293b', red: '#f87171', green: '#34d399', yellow: '#fbbf24',
+    blue: '#60a5fa', magenta: '#c084fc', cyan: '#22d3ee', white: '#e2e8f0',
+    brightBlack: '#64748b', brightRed: '#fca5a5', brightGreen: '#6ee7b7',
+    brightYellow: '#fcd34d', brightBlue: '#93c5fd', brightMagenta: '#d8b4fe',
+    brightCyan: '#67e8f9', brightWhite: '#f8fafc'
+};
+
 // API Base URL (empty for same host, which is local server)
 const API_BASE = '';
 
@@ -133,12 +162,31 @@ styleSheet.innerText = `
 document.head.appendChild(styleSheet);
 
 // ==================== Initialization ====================
+// initApp() drives everything (tab wiring, saved config, session restore), so an
+// exception anywhere inside it leaves a page that looks loaded but does nothing.
+// Surface the failure instead of letting it die quietly in the console.
+function bootApp() {
+    try {
+        initApp().catch(err => reportBootFailure(err));
+    } catch (err) {
+        reportBootFailure(err);
+    }
+}
+
+function reportBootFailure(err) {
+    console.error('Startup failed:', err);
+    const banner = document.createElement('div');
+    banner.className = 'boot-error';
+    banner.textContent =
+        `Startup failed: ${err && err.message ? err.message : err}. ` +
+        'Reload the page; if it persists, check the browser console.';
+    document.body.appendChild(banner);
+}
+
 if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-        initApp();
-    });
+    document.addEventListener('DOMContentLoaded', bootApp);
 } else {
-    initApp();
+    bootApp();
 }
 
 async function initApp() {
@@ -1460,30 +1508,6 @@ let testRunEventSource = null;
 // be a terminal emulator, not a list of <div>s. xterm.js is vendored under
 // web/vendor; if it failed to load we fall back to a plain scrolling log so a
 // run is still followable (without the animated bars).
-
-const terminal = {
-    term: null,
-    fitAddon: null,
-    ready: false,
-    // Absolute chunk index of the next event we expect from the server.
-    nextIndex: 0,
-    // Plain-text mirror, also kept client-side for Copy.
-    textLines: []
-};
-
-// WTS prints its own ANSI colours, but a handful of lines are ours; keep the
-// palette close to the app theme so the shell does not look foreign.
-const TERMINAL_THEME = {
-    background: '#07090e',
-    foreground: '#e2e8f0',
-    cursor: '#38bdf8',
-    selectionBackground: 'rgba(56, 189, 248, 0.3)',
-    black: '#1e293b', red: '#f87171', green: '#34d399', yellow: '#fbbf24',
-    blue: '#60a5fa', magenta: '#c084fc', cyan: '#22d3ee', white: '#e2e8f0',
-    brightBlack: '#64748b', brightRed: '#fca5a5', brightGreen: '#6ee7b7',
-    brightYellow: '#fcd34d', brightBlue: '#93c5fd', brightMagenta: '#d8b4fe',
-    brightCyan: '#67e8f9', brightWhite: '#f8fafc'
-};
 
 function initTerminal() {
     if (terminal.ready) return true;

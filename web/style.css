@@ -1168,6 +1168,23 @@ a {
     color: #e2e8f0;
 }
 
+/* Startup failure banner (see reportBootFailure in app.js): without it a
+   half-initialised page gives no clue that JS threw. */
+.boot-error {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 9999;
+    padding: 0.75rem 1.25rem;
+    background: var(--status-fail);
+    color: #fff;
+    font-family: var(--font-sans);
+    font-size: 0.9rem;
+    font-weight: 500;
+    box-shadow: 0 2px 12px var(--shadow-color);
+}
+
 /* ==================== ANALYTICS & LOGS ==================== */
 
 .filters-layout {
