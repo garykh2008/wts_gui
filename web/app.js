@@ -144,13 +144,21 @@ if (document.readyState === 'loading') {
 async function initApp() {
     // Initialize Lucide Icons
     lucide.createIcons();
-    
+
     // Theme setup
     setupTheme();
-    
+
+    // Console emulator: created eagerly so output streamed before the user
+    // switches to the Execution tab is not lost.
+    initTerminal();
+    applyTerminalTheme();
+    // A run reconnecting from a previous session replays into the terminal, so
+    // make sure it is sized before the first write lands.
+    fitTerminal();
+
     // Tab Navigation setup
     setupNavigation();
-    
+
     // Initial fetch of app status & load default config if stored
     await checkBackendStatus();
 }
@@ -182,8 +190,22 @@ function setupTheme() {
             themeBtn.innerHTML = '<i data-lucide="sun"></i>';
             localStorage.setItem('theme', 'dark');
         }
+        // The console keeps its own palette (xterm does not read CSS variables).
+        // Dark-on-dark in light mode would make the run output unreadable, so
+        // swap the whole theme rather than just the page chrome.
+        applyTerminalTheme();
         lucide.createIcons();
     });
+}
+
+function applyTerminalTheme() {
+    if (!terminal.ready) return;
+    terminal.term.options.theme = state.currentTheme === 'light'
+        ? Object.assign({}, TERMINAL_THEME, {
+            background: '#0f172a',
+            foreground: '#e2e8f0'
+        })
+        : TERMINAL_THEME;
 }
 
 function setupNavigation() {
@@ -220,6 +242,13 @@ function setupNavigation() {
             // Tab Specific Load triggers
             if (tabName === 'logs' && state.logFolders.length === 0) {
                 loadLogsFolders();
+            }
+            // xterm measures its font while visible; a terminal first opened in
+            // a hidden tab comes up with the wrong column count, so re-fit on
+            // every switch (it no-ops once the size is right).
+            if (tabName === 'execution') {
+                initTerminal();
+                fitTerminal();
             }
         });
     });
@@ -303,8 +332,8 @@ async function checkBackendStatus() {
             document.getElementById('stop-testing-btn').disabled = false;
             document.getElementById('exec-checkbox-list').querySelectorAll('input').forEach(i => i.disabled = true);
             
-            const term = document.getElementById('terminal-output');
-            term.innerHTML = '<div class="terminal-line system-msg">[System] Reconnected to ongoing test execution stream...</div>';
+            clearTerminal();
+            terminalNotice('[System] Reconnected to ongoing test execution stream...');
 
             // Reconnected mid-run: reconstruct live progress from restored selection.
             state.execRunning = true;
@@ -1424,6 +1453,162 @@ document.getElementById('ex-import-btn').addEventListener('click', () => {
 
 let testRunEventSource = null;
 
+// ---- Terminal (xterm.js) ----
+//
+// The runner emits real VT output: WTS draws its parallel device-configuration
+// progress with carriage returns and cursor-up escapes, so the console has to
+// be a terminal emulator, not a list of <div>s. xterm.js is vendored under
+// web/vendor; if it failed to load we fall back to a plain scrolling log so a
+// run is still followable (without the animated bars).
+
+const terminal = {
+    term: null,
+    fitAddon: null,
+    ready: false,
+    // Absolute chunk index of the next event we expect from the server.
+    nextIndex: 0,
+    // Plain-text mirror, also kept client-side for Copy.
+    textLines: []
+};
+
+// WTS prints its own ANSI colours, but a handful of lines are ours; keep the
+// palette close to the app theme so the shell does not look foreign.
+const TERMINAL_THEME = {
+    background: '#07090e',
+    foreground: '#e2e8f0',
+    cursor: '#38bdf8',
+    selectionBackground: 'rgba(56, 189, 248, 0.3)',
+    black: '#1e293b', red: '#f87171', green: '#34d399', yellow: '#fbbf24',
+    blue: '#60a5fa', magenta: '#c084fc', cyan: '#22d3ee', white: '#e2e8f0',
+    brightBlack: '#64748b', brightRed: '#fca5a5', brightGreen: '#6ee7b7',
+    brightYellow: '#fcd34d', brightBlue: '#93c5fd', brightMagenta: '#d8b4fe',
+    brightCyan: '#67e8f9', brightWhite: '#f8fafc'
+};
+
+function initTerminal() {
+    if (terminal.ready) return true;
+    const host = document.getElementById('terminal-output');
+    if (!host || typeof Terminal === 'undefined') {
+        document.getElementById('terminal-fallback').style.display = '';
+        return false;
+    }
+
+    const term = new Terminal({
+        // A PTY turns bare \n into \r\n, but the no-PTY fallback emits \n only;
+        // convertEol makes both render a line at a time without changing how
+        // the \r-only progress frames behave.
+        convertEol: true,
+        cursorBlink: false,
+        disableStdin: true,     // output-only view; input stays in the config UI
+        scrollback: 20000,      // long batches: keep plenty of history
+        fontSize: 12.5,
+        fontFamily: getComputedStyle(document.body).getPropertyValue('--font-mono').trim() || 'monospace',
+        theme: TERMINAL_THEME,
+        // WTS's bars assume a wide window; the fit addon keeps the column count
+        // in step with the card so a redraw does not wrap mid-line.
+        allowProposedApi: true
+    });
+    const fitAddon = new FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(host);
+    terminal.term = term;
+    terminal.fitAddon = fitAddon;
+    terminal.ready = true;
+
+    // Size to the card, and follow container resizes (window, tab switch, devtools).
+    fitTerminal();
+    if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(() => fitTerminal());
+        ro.observe(host);
+        terminal.observer = ro;
+    }
+    window.addEventListener('resize', fitTerminal);
+
+    // Clicking the terminal should not steal the page's keyboard shortcuts.
+    term.attachCustomKeyEventHandler(() => false);
+    return true;
+}
+
+function fitTerminal() {
+    if (!terminal.ready) return;
+    // The tab is hidden while not active -> keep the last good size so a
+    // re-fit when the user returns does not collapse the buffer.
+    const host = document.getElementById('terminal-output');
+    if (!host || !host.offsetParent) return;
+    try {
+        terminal.fitAddon.fit();
+        // Redraw what is already on screen so cursor-positioned content lines up
+        // with the new column count.
+        terminal.term.refresh(0, terminal.term.rows - 1);
+    } catch (e) {
+        // fit() throws when the element has zero size; ignore and retry later.
+    }
+}
+
+// Write raw VT output. `data` is exactly what the server read from the PTY.
+function writeTerminal(data) {
+    if (!data) return;
+    if (terminal.ready) {
+        terminal.term.write(data);
+    } else {
+        const fb = document.getElementById('terminal-fallback');
+        if (fb) {
+            fb.textContent += stripAnsiClient(data);
+            fb.scrollTop = fb.scrollHeight;
+        }
+    }
+}
+
+// Mirror the server's plain-text view in the browser (used by Copy). Chunks
+// arrive on line boundaries, but a redraw chunk can hold several \r-separated
+// updates, so split them out here too.
+function trackTerminalText(text) {
+    if (!text) return;
+    // stripAnsiClient() already folded CRs into newlines.
+    const lines = stripAnsiClient(text).split('\n');
+    // A trailing newline yields an empty tail; drop it unless it is meaningful.
+    if (lines.length && lines[lines.length - 1] === '') lines.pop();
+    lines.forEach(l => terminal.textLines.push(l));
+    if (terminal.textLines.length > 20000) {
+        terminal.textLines.splice(0, terminal.textLines.length - 20000);
+    }
+}
+
+// Mirrors strip_ansi() on the server. The CR folding matters: a PTY applies
+// ONLCR, so the runner's own CRLF arrives as CR CR LF, and simply turning every
+// CR into a newline would make every normal line end look like a blank line.
+function stripAnsiClient(s) {
+    return String(s)
+        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+        .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+        .replace(/\x1b[@-Z\\-_]/g, '')
+        .replace(/\r+\n/g, '\n')
+        .replace(/\r+/g, '\n');
+}
+
+// Print a line of our own (system notices) in a distinguishable style.
+function terminalNotice(text) {
+    if (!text) return;
+    writeTerminal(`\r\n\x1b[1;36m${text}\x1b[0m\r\n`);
+}
+
+function clearTerminal() {
+    terminal.textLines = [];
+    terminal.nextIndex = 0;
+    if (terminal.ready) {
+        // Clearing scrollback as well as the viewport; plain reset() would leave
+        // the old buffer reachable by scrolling up.
+        terminal.term.reset();
+        terminal.term.clear();
+    }
+    const fb = document.getElementById('terminal-fallback');
+    if (fb) fb.textContent = '';
+}
+
+function terminalPlainText() {
+    return terminal.textLines.join('\n');
+}
+
 document.getElementById('start-testing-btn').addEventListener('click', async () => {
     const tests = Array.from(state.selectedTests);
     if (tests.length === 0) return;
@@ -1450,9 +1635,9 @@ document.getElementById('start-testing-btn').addEventListener('click', async () 
     document.getElementById('exec-checkbox-list').querySelectorAll('input').forEach(i => i.disabled = true);
     
     // Clear terminal log view
-    const term = document.getElementById('terminal-output');
-    term.innerHTML = '<div class="terminal-line system-msg">[System] Initiating testing process...</div>';
-    
+    clearTerminal();
+    terminalNotice('[System] Initiating testing process...');
+
     // Call trigger endpoint
     const res = await apiFetch('/api/run', {
         method: 'POST',
@@ -1474,7 +1659,7 @@ document.getElementById('start-testing-btn').addEventListener('click', async () 
         // Start streaming output
         startConsoleOutputSSE();
     } else {
-        term.innerHTML += `<div class="terminal-line fail-msg">[Error] ${esc(res.error || 'Failed to start subprocess')}</div>`;
+        writeTerminal(`\r\n\x1b[1;31m[Error] ${res.error || 'Failed to start subprocess'}\x1b[0m\r\n`);
         document.getElementById('start-testing-btn').disabled = false;
         document.getElementById('stop-testing-btn').disabled = true;
         document.getElementById('exec-checkbox-list').querySelectorAll('input').forEach(i => i.disabled = false);
@@ -1482,22 +1667,36 @@ document.getElementById('start-testing-btn').addEventListener('click', async () 
 });
 
 function startConsoleOutputSSE() {
-    const term = document.getElementById('terminal-output');
-    
     if (testRunEventSource) {
         testRunEventSource.close();
     }
-    
+
     testRunEventSource = new EventSource(`${API_BASE}/api/run/stream`);
-    
+
     testRunEventSource.onmessage = (event) => {
-        // Parse incoming lines
-        const line = JSON.parse(event.data);
-        appendTerminalLine(line);
+        // Raw VT output from the PTY; hand it straight to the emulator.
+        const payload = JSON.parse(event.data);
+        let data = payload;
+        if (payload && typeof payload === 'object') {
+            // The stream replays from the start of the run, so a reconnect
+            // would duplicate everything. Skip chunks we have already seen.
+            if (typeof payload.index === 'number' && payload.index < terminal.nextIndex) return;
+            if (typeof payload.index === 'number') terminal.nextIndex = payload.index + 1;
+            data = payload.data;
+        }
+        writeTerminal(data);
+
+        // Keep a plain-text mirror in step: the emulator owns the raw VT, but
+        // Copy and the PASS/FAIL scans need the readable text (each progress
+        // redraw on its own line, same rule the server uses for /api/run/output-text).
+        if (data) {
+            trackTerminalText(data);
+            stripAnsiClient(data).split(/\r\n|\r|\n/).forEach(noteRunnerLine);
+        }
     };
     
     testRunEventSource.addEventListener('finished', (event) => {
-        appendTerminalLine('\n--- FINISHED ---', 'system-msg');
+        terminalNotice('--- FINISHED ---');
         testRunEventSource.close();
         testRunEventSource = null;
         
@@ -1623,40 +1822,20 @@ document.querySelectorAll('#exec-view-toggle .view-btn').forEach(btn => {
     btn.addEventListener('click', () => setExecView(btn.getAttribute('data-view')));
 });
 
-function appendTerminalLine(text, customClass = '') {
-    const term = document.getElementById('terminal-output');
-    
-    const line = document.createElement('div');
-    line.className = 'terminal-line';
-    
-    // Parse formatting / classes based on ANSI color codes or content
-    const PASS_RESULT_RE = /final test result\s*--->\s*pass/i;
-    const FAIL_RESULT_RE = /final test result\s*--->\s*fail/i;
+// Scan one plain-text line for the markers that mean "a test case just
+// finished", and refresh the live counters. Kept separate from the terminal
+// rendering: the emulator shows raw VT, this only inspects the text mirror.
+const PASS_RESULT_RE = /final test result\s*--->\s*pass/i;
+const FAIL_RESULT_RE = /final test result\s*--->\s*fail/i;
 
-    if (customClass) {
-        line.classList.add(customClass);
-    } else if (PASS_RESULT_RE.test(text)) {
-        // Definitive PASS result line
-        line.classList.add('pass-msg');
-        syncExecStatsFromLogs();
-    } else if (FAIL_RESULT_RE.test(text)) {
-        // Definitive FAIL result line
-        line.classList.add('fail-msg');
-        syncExecStatsFromLogs();
-    } else if (text.includes('---')) {
-        line.classList.add('header-msg');
-    }
-    
-    // Also trigger log sync when WTS outputs 'Update Finished..' (end of single testcase)
-    if (text.includes('Update Finished..') || text.includes('Stopping FTP server')) {
+function noteRunnerLine(line) {
+    if (!line) return;
+    if (PASS_RESULT_RE.test(line)
+        || FAIL_RESULT_RE.test(line)
+        || line.includes('Update Finished..')
+        || line.includes('Stopping FTP server')) {
         syncExecStatsFromLogs();
     }
-    
-    line.innerText = text;
-    term.appendChild(line);
-    
-    // Scroll to bottom
-    term.scrollTop = term.scrollHeight;
 }
 
 function updateProgressMetrics() {
@@ -1682,26 +1861,36 @@ function updateProgressMetrics() {
 document.getElementById('stop-testing-btn').addEventListener('click', async () => {
     const res = await apiFetch('/api/stop', { method: 'POST' });
     if (res && res.success) {
-        appendTerminalLine('\n[System] ABORT REQUEST SENT.', 'fail-msg');
+        writeTerminal('\r\n\x1b[1;31m[System] ABORT REQUEST SENT.\x1b[0m\r\n');
     }
 });
 
 // Clear/Copy Terminal Output
 document.getElementById('clear-terminal-btn').addEventListener('click', () => {
-    document.getElementById('terminal-output').innerHTML = '';
+    clearTerminal();
 });
 
 document.getElementById('copy-terminal-btn').addEventListener('click', () => {
-    const lines = Array.from(document.querySelectorAll('#terminal-output .terminal-line'))
-        .map(el => el.innerText)
-        .join('\n');
-        
-    navigator.clipboard.writeText(lines).then(() => {
+    // Prefer the browser mirror, but fall back to the server's plain-text view:
+    // after a page refresh the terminal only has what the replay stream sent.
+    let text = terminalPlainText();
+    if (!text.trim()) {
+        apiFetch('/api/run/output-text').then(res => {
+            const lines = (res && res.lines) || [];
+            copyToClipboard(lines.join('\n'));
+        });
+        return;
+    }
+    copyToClipboard(text);
+});
+
+function copyToClipboard(text) {
+    navigator.clipboard.writeText(text).then(() => {
         showNotification('Console logs copied to clipboard.', 'green');
     }).catch(err => {
         showNotification('Failed to copy clipboard.', 'red');
     });
-});
+}
 
 // ==================== Analytics Tab Logic ====================
 

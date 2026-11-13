@@ -18,6 +18,8 @@
 - `[x]` Support granular device toggling for duplicate device names with distinct IPs
 - `[x]` Implement paired toggling of control agent and wireless IP parameters with mutual exclusion
 - `[x]` Fix STA/DUT variable style pairing logic (flexible prefix/type matcher)
+- `[x]` Run `wts` under a PTY and render its output in xterm.js so the parallel
+      Config Device progress bars animate like in a native terminal
 - `[ ]` Verify application functionality and package exe
 
 

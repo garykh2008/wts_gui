@@ -1119,58 +1119,53 @@ a {
     font-size: 0.85rem;
 }
 
-/* Console Terminal rendering */
-.terminal-view {
-    background-color: #07090e;
-    border-radius: 8px;
-    font-family: var(--font-mono);
-    font-size: 0.85rem;
-    padding: 1.25rem;
-    overflow-y: auto;
+/* Console Terminal rendering.
+   The console is a real VT emulator (xterm.js), because WTS repaints its
+   parallel device-configuration progress bars in place with CR/cursor escapes.
+   xterm needs a definite box to size itself against, so the shell owns the
+   height and the view fills it. */
+.terminal-shell {
+    position: relative;
+    display: flex;
     flex-grow: 1;
     height: 480px;
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
+    padding: 0.75rem 0.25rem 0.5rem 0.75rem;
+    background-color: #07090e;
+    border-radius: 8px;
     border: 1px solid var(--border-color);
+    overflow: hidden;
 }
 
-.terminal-line {
-    color: #e2e8f0;
+.terminal-view {
+    flex-grow: 1;
+    min-width: 0;
+    height: 100%;
+    font-family: var(--font-mono);
+    background-color: transparent;
+}
+
+/* xterm ships its own viewport/screen sizing; these two rules only stop the
+   browser's default focus outline from clipping the cursor row. */
+.terminal-view .xterm { height: 100%; padding: 0; }
+.terminal-view .xterm-viewport { background-color: transparent !important; }
+.terminal-view .xterm-viewport::-webkit-scrollbar { width: 10px; }
+.terminal-view .xterm-viewport::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.35);
+    border-radius: 5px;
+}
+
+/* Plain-text fallback used when xterm.js could not be loaded (offline build
+   with the vendor assets missing). Mirrors the old line-based view. */
+.terminal-fallback {
+    position: absolute;
+    inset: 0.75rem 0.25rem 0.5rem 0.75rem;
+    overflow-y: auto;
+    font-family: var(--font-mono);
+    font-size: 0.85rem;
     line-height: 1.5;
     white-space: pre-wrap;
     word-break: break-all;
-}
-
-.terminal-line.system-msg {
-    color: var(--accent-color);
-    font-weight: bold;
-}
-
-.terminal-line.header-msg {
-    color: #818cf8;
-    font-weight: bold;
-    border-bottom: 1px dashed rgba(129, 140, 248, 0.3);
-    padding-bottom: 4px;
-    margin-top: 8px;
-}
-
-.terminal-line.pass-msg {
-    color: var(--status-pass);
-    font-weight: bold;
-    background-color: var(--status-pass-bg);
-    padding: 2px 6px;
-    border-radius: 4px;
-    display: inline-block;
-}
-
-.terminal-line.fail-msg {
-    color: var(--status-fail);
-    font-weight: bold;
-    background-color: var(--status-fail-bg);
-    padding: 2px 6px;
-    border-radius: 4px;
-    display: inline-block;
+    color: #e2e8f0;
 }
 
 /* ==================== ANALYTICS & LOGS ==================== */

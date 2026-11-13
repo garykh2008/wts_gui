@@ -26,6 +26,9 @@ WTS GUI 是一個專為 **無線測試系統 (WTS)** 工具設計的圖形使用
         *   **Ignore Cases with selected testbeds**: 排除使用特定測試平台的測試案例 (自動連結到設定編輯器中禁用的裝置)。
     *   支援單選或批次選擇測試進行執行。
         即時 **Terminal Output**，並帶有顏色編碼的 **Pass/Fail** 指示。
+    *   Terminal 為真正的 VT 模擬器（xterm.js）：WTS 執行時會配置虛擬 TTY（PTY），
+        因此平行化的 **Config Device** 動態進度條會像原生 terminal 一樣原地更新，
+        而不是被壓成一行靜止文字。
 *   **結果分析 (Test Result)**:
     *   掃描日誌目錄並分析測試結果 (PASS/FAIL/NT 狀態)。
     *   支援依 **Role** 和 **Date** 篩選。

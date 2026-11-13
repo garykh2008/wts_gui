@@ -6,6 +6,12 @@
     <title>WTS GUI Dashboard</title>
     <!-- Custom styling -->
     <link rel="stylesheet" href="style.css">
+    <!-- xterm.js (vendored in web/vendor so the app also works offline).
+         The terminal needs a real VT emulator: WTS redraws its parallel device
+         progress bars with CR/cursor escapes, which a <div> per line cannot show. -->
+    <link rel="stylesheet" href="vendor/xterm.css">
+    <script src="vendor/xterm.js"></script>
+    <script src="vendor/addon-fit.js"></script>
     <!-- Google Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -327,8 +333,12 @@
                                 </div>
                             </div>
                             <div class="card-body no-padding flex-grow flex-column">
-                                <div class="terminal-view" id="terminal-output">
-                                    <div class="terminal-line system-msg">[System] Console initialized. Ready to execute tests.</div>
+                                <div class="terminal-shell">
+                                    <div class="terminal-view" id="terminal-output"></div>
+                                    <!-- Shown when xterm.js is unavailable (offline build,
+                                         vendored assets missing). Falls back to a plain
+                                         text log so the run is still followable. -->
+                                    <div class="terminal-fallback" id="terminal-fallback" style="display: none;"></div>
                                 </div>
                             </div>
                         </div>

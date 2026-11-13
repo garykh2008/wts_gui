@@ -6,6 +6,7 @@ import logging
 import zipfile
 import shutil
 import threading
+import signal
 import subprocess
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -29,14 +30,24 @@ LINUX_EDITOR_COMMAND = None
 # Current active test runner state
 RUNNER_LOCK = threading.Lock()
 ACTIVE_SUBPROCESS = None
+# The runner writes its raw output into OUTPUT_HISTORY as CHUNKS, not lines.
+# WTS draws its device-configuration progress bars with carriage returns and
+# cursor-up escapes, so line-splitting would destroy them; the browser gets the
+# original byte stream and renders it in a real terminal emulator (xterm.js).
+# A chunk normally ends on a newline, so the buffer still reads as lines in a
+# log viewer, but a redraw sequence stays in one chunk.
 OUTPUT_HISTORY = []
-# Absolute index of OUTPUT_HISTORY[0] once older lines get trimmed (see #7).
-# SSE consumers track an absolute line number and subtract this base.
+# Absolute index of OUTPUT_HISTORY[0] once older chunks get trimmed (see #7).
+# SSE consumers track an absolute index and subtract this base.
 OUTPUT_HISTORY_BASE = 0
-# Cap on retained output lines so long runs cannot exhaust memory. When the
+# Cap on retained output chunks so long runs cannot exhaust memory. When the
 # buffer exceeds MAX, it is trimmed back down to KEEP and the base advances.
 OUTPUT_HISTORY_MAX = 200000
 OUTPUT_HISTORY_KEEP = 150000
+# Plain-text mirror of the current run's output with ANSI escapes removed, used
+# by the Copy button and by the result-line scans that drive the live counters.
+OUTPUT_TEXT_LINES = []
+OUTPUT_TEXT_MAX = 20000
 IS_RUNNING = False
 # Snapshot of log-folder names present when the current run started, used to
 # scope "current run only" analytics to genuinely new folders (replaces the
@@ -559,6 +570,11 @@ def safe_path_within(base_dir, *parts):
 def to_wsl_path(win_path):
     if not win_path:
         return ""
+    # Already a Linux path (the runner lives inside the distribution): converting
+    # it would resolve os.path.abspath() against the Windows CWD and point at a
+    # path that does not exist in WSL.
+    if win_path.startswith('/'):
+        return win_path
     win_path = os.path.abspath(win_path)
     match = re.match(r'^([a-zA-Z]):(.*)$', win_path)
     if match:
@@ -598,23 +614,255 @@ def parse_date_from_folder_name(name):
         
     return None
 
-def _append_output(line):
-    """Append one line of runner output, trimming the buffer if it grows past
+_ANSI_OSC_RE = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
+_ANSI_CSI_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+_ANSI_ESC_RE = re.compile(r'\x1b[@-Z\\-_]')
+_ANSI_OTHER_RE = re.compile(r'[\x00-\x08\x0b\x0e-\x1f\x7f]')
+
+# Carriage returns are kept here as line breaks: the text mirror only feeds
+# plain-text consumers (clipboard, "Final Test Result" scans), which want each
+# redraw on its own line rather than concatenated.
+def strip_ansi(text):
+    """Remove ANSI/VT control sequences, returning displayable text."""
+    text = _ANSI_OSC_RE.sub('', text)
+    text = _ANSI_CSI_RE.sub('', text)
+    text = _ANSI_ESC_RE.sub('', text)
+    return _ANSI_OTHER_RE.sub('', text)
+
+# Unterminated tail of the last chunk. Chunks normally end on a terminator, but
+# a flush forced by PTY_PARTIAL_FLUSH (or a chunk boundary mid-line) leaves a
+# fragment that belongs to the next line, not a line of its own.
+OUTPUT_TEXT_PARTIAL = ""
+
+def _append_text_lines(text):
+    """Feed a raw chunk into the plain-text mirror, splitting on both newlines
+    and carriage returns (each progress redraw becomes its own line)."""
+    global OUTPUT_TEXT_PARTIAL
+    # A PTY applies ONLCR, so a program's own CRLF arrives as CR CR LF and any
+    # CR is followed by LF. Fold each CR-run-plus-LF into a single newline
+    # first; only the remaining bare CRs are progress redraws.
+    text = strip_ansi(re.sub(r'\r+\n', '\n', text))
+    text = re.sub(r'\r+', '\n', text)
+    if not text:
+        return
+    pieces = text.split('\n')
+    # The first piece continues whatever the previous chunk left unfinished.
+    pieces[0] = OUTPUT_TEXT_PARTIAL + pieces[0]
+    OUTPUT_TEXT_PARTIAL = pieces.pop()  # "" when the chunk ended on a terminator
+    if pieces:
+        OUTPUT_TEXT_LINES.extend(pieces)
+        if len(OUTPUT_TEXT_LINES) > OUTPUT_TEXT_MAX:
+            del OUTPUT_TEXT_LINES[:len(OUTPUT_TEXT_LINES) - OUTPUT_TEXT_MAX]
+
+def _flush_text_partial():
+    """Promote a half-written final line to a real line (used at end of run so
+    the tail is not lost)."""
+    global OUTPUT_TEXT_PARTIAL
+    if OUTPUT_TEXT_PARTIAL:
+        OUTPUT_TEXT_LINES.append(OUTPUT_TEXT_PARTIAL)
+        OUTPUT_TEXT_PARTIAL = ""
+        if len(OUTPUT_TEXT_LINES) > OUTPUT_TEXT_MAX:
+            del OUTPUT_TEXT_LINES[:len(OUTPUT_TEXT_LINES) - OUTPUT_TEXT_MAX]
+
+def _append_output(chunk):
+    """Append one chunk of runner output, trimming the buffer if it grows past
     OUTPUT_HISTORY_MAX so a long run cannot exhaust memory."""
     global OUTPUT_HISTORY_BASE
-    OUTPUT_HISTORY.append(line)
+    if not chunk:
+        return
+    OUTPUT_HISTORY.append(chunk)
     if len(OUTPUT_HISTORY) > OUTPUT_HISTORY_MAX:
         drop = len(OUTPUT_HISTORY) - OUTPUT_HISTORY_KEEP
         del OUTPUT_HISTORY[:drop]
         OUTPUT_HISTORY_BASE += drop
+    _append_text_lines(chunk)
+
+def _find_wsl_distro():
+    """Return the first WSL distribution name, or None.
+
+    ``wsl -l -q`` prints UTF-16LE on Windows, which is why the output is decoded
+    manually rather than trusted as text."""
+    try:
+        out = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, timeout=15)
+    except Exception as e:
+        logger.warning(f"WSL probe failed: {e}")
+        return None
+    raw = out.stdout or b""
+    if not raw:
+        return None
+    try:
+        text = raw.decode("utf-16-le", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="replace")
+    except Exception:
+        text = raw.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        line = line.strip().strip("\x00")
+        if line:
+            return line
+    return None
+
+
+def build_wsl_pty_command(wsl_cmd):
+    """Wrap a WSL command line so it runs under a real PTY.
+
+    ``wsl.exe <prog>`` gives the program pipes, so WTS sees a non-TTY and skips
+    its parallel progress rendering. Running it through util-linux ``script``
+    inside the distribution allocates a PTY -- the same trick used on Linux --
+    while the escape sequences flow back out through wsl.exe unchanged.
+    """
+    import shlex
+    distro = _find_wsl_distro()
+    inner = " ".join(shlex.quote(part) for part in wsl_cmd)
+    # -f = flush after every write (so the bars animate), -e = return the
+    # child's exit status, -q = no "Script started" banner.
+    script_cmd = (
+        "export TERM=xterm-256color; "
+        "command -v script >/dev/null 2>&1 || exec " + inner + "; "
+        "exec script -f -e -q -c " + shlex.quote(inner) + " /dev/null"
+    )
+    prefix = ["wsl.exe"]
+    if distro:
+        prefix += ["-d", distro]
+    return prefix + ["--exec", "bash", "-lc", script_cmd]
+
+
+def start_subprocess_in_pty(cmd_to_run, env, cwd):
+    """Launch *cmd_to_run* attached to a pseudo-terminal instead of a pipe.
+
+    WTS draws its parallel "Config Device" progress with carriage returns and
+    cursor movement, and only does so when stdout is a TTY -- under a plain pipe
+    it detects the non-interactive stream and emits nothing (or one flat line).
+    A PTY makes the child see a real terminal, so the browser receives the same
+    control sequences a native terminal would show.
+
+    Returns (process, master_fd). master_fd is None when no PTY is available
+    (Windows without pywinpty), in which case the caller falls back to a pipe.
+    """
+    if os.name == 'nt':
+        # pywinpty, if installed, gives a genuine Windows console PTY. It has to
+        # be imported lazily: it is a compiled extension (pywinpty ships
+        # winpty.pyd / conpty) and is optional, so a plain checkout still runs.
+        try:
+            from winpty import PtyProcess  # type: ignore
+        except ImportError:
+            logger.debug("pywinpty not installed; Windows PTY unavailable")
+            return None, None
+        try:
+            proc = PtyProcess.spawn(
+                subprocess.list2cmdline(cmd_to_run) if isinstance(cmd_to_run, (list, tuple)) else cmd_to_run,
+                cwd=cwd,
+                env=dict(env, PYTHONUNBUFFERED="1", TERM="xterm-256color"),
+                dimensions=(40, 200),
+            )
+            return proc, None
+        except Exception as e:
+            logger.warning(f"PTY spawn failed, falling back to pipe: {e}")
+            return None, None
+
+    import pty
+    master_fd, slave_fd = pty.openpty()
+    try:
+        # A generous fixed window: the progress renderer pads and pads back with
+        # cursor escapes, and a narrow terminal would make it wrap mid-redraw.
+        import fcntl, termios, struct
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 200, 0, 0))
+        child_env = dict(env)
+        child_env.setdefault("TERM", "xterm-256color")
+        # Keep the runner's own ANSI colours (it degrades to plain text when it
+        # thinks nobody is watching, which is exactly what we want to avoid).
+        child_env.pop("NO_COLOR", None)
+        proc = subprocess.Popen(
+            cmd_to_run,
+            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+            env=child_env, cwd=cwd, close_fds=True, start_new_session=True,
+        )
+    finally:
+        os.close(slave_fd)
+    return proc, master_fd
+
+
+
+# A single "line" of runner output is normally short. If a partial line grows
+# past this, flush it anyway: an unterminated write (a spinner, a build log
+# arriving without newlines) would otherwise accumulate without bound and the
+# browser would only see it once the process exits.
+PTY_PARTIAL_FLUSH = 64 * 1024
+
+def _flush_chunks(pending):
+    """Split accumulated text into chunks at every newline / carriage return.
+
+    A chunk boundary is what the browser receives as one SSE message, so this
+    is what makes a progress redraw animate: each ``\\r``-terminated frame is
+    delivered on its own instead of being glued to the next one. Returns the
+    trailing partial line (kept until more data or EOF arrives)."""
+    cut = max(pending.rfind("\n"), pending.rfind("\r"))
+    if cut < 0:
+        if len(pending) >= PTY_PARTIAL_FLUSH:
+            _append_output(pending)
+            return ""
+        return pending
+    _append_output(pending[:cut + 1])
+    return pending[cut + 1:]
+
+
+def _read_pipe_chunks(pipe):
+    """Read a binary pipe in small blocks, emitting a chunk per line/redraw.
+
+    Used for the WSL path, where wsl.exe is a plain pipe but the bytes already
+    contain the PTY's escape sequences."""
+    pending = ""
+    while True:
+        try:
+            data = pipe.read(4096)
+        except (OSError, ValueError):
+            break
+        if not data:
+            break
+        pending = _flush_chunks(pending + data.decode("utf-8", errors="replace"))
+    if pending:
+        _append_output(pending)
+
+
+def _read_pty_output(fd, proc):
+    """Pump the PTY master until the child exits, appending chunks as they
+    arrive. Chunks are flushed on newline so the SSE stream stays responsive,
+    and a lone '\\r' (progress redraw) also flushes -- otherwise a redraw would
+    sit in the buffer until the next newline and the bar would jump instead of
+    animate."""
+    import select
+    pending = ""
+    while True:
+        try:
+            ready, _, _ = select.select([fd], [], [], 0.2)
+        except (OSError, ValueError):
+            break
+        if not ready:
+            if proc.poll() is not None:
+                break
+            continue
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            # EIO on Linux once the child closes the slave side.
+            break
+        if not data:
+            break
+        pending = _flush_chunks(pending + data.decode("utf-8", errors="replace"))
+    if pending:
+        _append_output(pending)
+
 
 def run_tests_thread(cmd, use_wsl, cwd=None):
     global ACTIVE_SUBPROCESS, IS_RUNNING
 
     cmd_to_run = cmd
+    # True when the child runs inside WSL, where it needs the PTY wrapper (see
+    # build_wsl_pty_command) to look like an interactive terminal.
+    wsl_pty_cmd = None
     if os.name == 'nt' and use_wsl:
         wsl_exe_path = to_wsl_path(cmd[0])
+        wsl_cmd = [wsl_exe_path] + list(cmd[1:])
         cmd_to_run = ["wsl.exe", wsl_exe_path] + cmd[1:]
+        wsl_pty_cmd = build_wsl_pty_command(wsl_cmd)
 
     env = dict(os.environ)
     if hasattr(sys, '_MEIPASS'):
@@ -625,24 +873,73 @@ def run_tests_thread(cmd, use_wsl, cwd=None):
             else:
                 env.pop(key, None)
 
-    try:
+    # WSL runs take a different route: the PTY has to be allocated *inside* the
+    # distribution (there is no host-side fd for it), so they always launch via
+    # wsl.exe -- no pywinpty involved.
+    proc, master_fd = (None, None)
+    if wsl_pty_cmd:
         ACTIVE_SUBPROCESS = subprocess.Popen(
-            cmd_to_run, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1,
+            wsl_pty_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=False, bufsize=0,
             env=env,
             cwd=cwd,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
         )
+        proc = ACTIVE_SUBPROCESS
+    else:
+        proc, master_fd = start_subprocess_in_pty(cmd_to_run, env, cwd)
 
-        for line in iter(ACTIVE_SUBPROCESS.stdout.readline, ''):
-            if line:
-                _append_output(line)
+    try:
+        if proc is not None and master_fd is None and wsl_pty_cmd:
+            # Pipe from wsl.exe that already carries VT sequences; chunk on CR/LF
+            # so redraws reach the browser one at a time.
+            _read_pipe_chunks(proc.stdout)
+            proc.wait()
+        elif proc is not None and master_fd is not None:
+            ACTIVE_SUBPROCESS = proc
+            _read_pty_output(master_fd, proc)
+            proc.wait()
+        elif proc is not None:
+            # pywinpty process: no fd, read through its own interface.
+            ACTIVE_SUBPROCESS = proc
+            pending = ""
+            while proc.isalive():
+                try:
+                    chunk = proc.read(4096)
+                except EOFError:
+                    break
+                if chunk:
+                    pending = _flush_chunks(pending + chunk)
+            if pending:
+                _append_output(pending)
+            proc.wait()
+        else:
+            ACTIVE_SUBPROCESS = subprocess.Popen(
+                cmd_to_run, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1,
+                env=env,
+                cwd=cwd,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+            )
 
-        ACTIVE_SUBPROCESS.stdout.close()
-        ACTIVE_SUBPROCESS.wait()
+            for line in iter(ACTIVE_SUBPROCESS.stdout.readline, ''):
+                if line:
+                    _append_output(line)
+
+            ACTIVE_SUBPROCESS.stdout.close()
+            ACTIVE_SUBPROCESS.wait()
     except Exception as e:
         _append_output(f"Error running command: {e}\n")
     finally:
+        # A run often ends without a trailing newline; without this the last
+        # line (frequently the Final Test Result line) is missing from the
+        # text mirror and from Copy.
+        _flush_text_partial()
+        if master_fd is not None:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
         with RUNNER_LOCK:
             IS_RUNNING = False
             ACTIVE_SUBPROCESS = None
@@ -1306,19 +1603,34 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                 response_data = {"results": results}
                 
             elif path == "/api/run/stream":
-                # Server Sent Events (SSE) streaming of test runner output
+                # Server Sent Events (SSE) streaming of test runner output.
+                # Each event carries RAW terminal output (ANSI escapes intact):
+                # the browser feeds it straight into xterm.js, which is what
+                # makes WTS's carriage-return progress bars animate instead of
+                # piling up as separate lines.
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.send_header('Cache-Control', 'no-cache')
                 self.send_header('Connection', 'keep-alive')
+                # Proxies/browsers otherwise buffer the stream and the terminal
+                # only updates in bursts.
+                self.send_header('X-Accel-Buffering', 'no')
                 self._send_cors_headers()
                 self.end_headers()
-                
-                # sent_index is an ABSOLUTE line number. OUTPUT_HISTORY may be
-                # trimmed from the front (OUTPUT_HISTORY_BASE tracks how many
-                # lines were dropped), so we translate to a local index each
-                # iteration and skip ahead if the client fell behind the window.
+
+                # The client may pass ?from=N to resume at an absolute chunk
+                # index (used on reconnect so the terminal is replayed once
+                # rather than duplicated).
                 sent_index = 0
+                try:
+                    sent_index = max(0, int(query.get('from', ['0'])[0]))
+                except (TypeError, ValueError, AttributeError, IndexError):
+                    sent_index = 0
+
+                # sent_index is an ABSOLUTE chunk index. OUTPUT_HISTORY may be
+                # trimmed from the front (OUTPUT_HISTORY_BASE tracks how many
+                # chunks were dropped), so we translate to a local index each
+                # iteration and skip ahead if the client fell behind the window.
                 while True:
                     try:
                         wrote_any = False
@@ -1330,8 +1642,10 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                                 continue
                             if local_idx >= len(OUTPUT_HISTORY):
                                 break
-                            line = OUTPUT_HISTORY[local_idx]
-                            self.wfile.write(f"data: {json.dumps(line)}\n\n".encode('utf-8'))
+                            chunk = OUTPUT_HISTORY[local_idx]
+                            # `index` lets the client resume from where it left off.
+                            payload = json.dumps({"index": sent_index, "data": chunk})
+                            self.wfile.write(f"data: {payload}\n\n".encode('utf-8'))
                             sent_index += 1
                             wrote_any = True
                         if wrote_any:
@@ -1350,6 +1664,12 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                         # Client disconnected
                         break
                 return
+
+            elif path == "/api/run/output-text":
+                # Plain-text mirror of the current run (ANSI stripped, each
+                # progress redraw on its own line): used for Copy and for the
+                # PASS/FAIL result scan that drives the live counters.
+                response_data = {"lines": list(OUTPUT_TEXT_LINES)}
             
             else:
                 self.send_error(404, f"API Route Not Found: {path}")
@@ -1737,6 +2057,7 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                 selected_tests = body.get("tests", [])
 
                 global IS_RUNNING, CURRENT_RUN_BASELINE_FOLDERS, OUTPUT_HISTORY_BASE
+                global OUTPUT_TEXT_LINES, OUTPUT_TEXT_PARTIAL
 
                 # Acquire the runner lock so the "already running?" check and the
                 # IS_RUNNING flip happen atomically (prevents two concurrent
@@ -1768,9 +2089,11 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                             baseline = set()
                     CURRENT_RUN_BASELINE_FOLDERS = baseline
 
-                    # Reset output buffer for the new run.
+                    # Reset output buffers for the new run.
                     OUTPUT_HISTORY.clear()
                     OUTPUT_HISTORY_BASE = 0
+                    OUTPUT_TEXT_LINES[:] = []
+                    OUTPUT_TEXT_PARTIAL = ""
 
                     # Compute project role prefix
                     project_role = "EHT"
@@ -1813,7 +2136,29 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                     proc = ACTIVE_SUBPROCESS if IS_RUNNING else None
                 if proc:
                     try:
-                        proc.terminate()
+                        # The WSL path wraps the runner in script(1), so terminating
+                        # wsl.exe alone can leave the testbed process running inside
+                        # the distribution. Kill the whole tree where that is
+                        # possible, then fall back to a plain terminate.
+                        stopped = False
+                        if os.name == 'nt':
+                            try:
+                                subprocess.run(
+                                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                    capture_output=True, timeout=15)
+                                stopped = True
+                            except Exception as e:
+                                logger.debug(f"taskkill failed, falling back: {e}")
+                        else:
+                            # A PTY child is its own session leader (start_new_session),
+                            # so kill the group to take script/children with it.
+                            try:
+                                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                                stopped = True
+                            except Exception as e:
+                                logger.debug(f"killpg failed, falling back: {e}")
+                        if not stopped:
+                            proc.terminate()
                         response_data = {"success": True, "message": "Tests execution terminated"}
                     except Exception as e:
                         response_data = {"error": f"Failed to stop tests: {str(e)}"}

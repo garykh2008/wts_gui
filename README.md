@@ -26,6 +26,10 @@ This tool supports cross-platform execution, including **Windows (Native / WSL)*
         *   **Ignore Cases with selected testbeds**: Excludes test cases that utilize specific testbeds (automatically linked to disabled devices in the Config Editor).
     *   Supports single or batch selection of tests for execution.
     *   Real-time Terminal Output with color-coded Pass/Fail indicators.
+    *   The terminal is a real VT emulator (xterm.js): WTS is run under a
+        pseudo-TTY, so its parallel **Config Device** progress bars animate in
+        place exactly as they do in a native terminal instead of collapsing into
+        a single frozen line.
 *   **Results Analysis (Test Result)**:
     *   Scans log directories and analyzes test results (PASS/FAIL/NT status).
     *   Supports filtering by Role and Date.
