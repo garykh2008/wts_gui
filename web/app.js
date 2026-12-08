@@ -53,7 +53,12 @@ const terminal = {
     // Absolute chunk index of the next event we expect from the server.
     nextIndex: 0,
     // Plain-text mirror, also kept client-side for Copy.
-    textLines: []
+    textLines: [],
+    // Keyboard input is only forwarded while a run is active, so typing on an
+    // idle console cannot reach a finished process (or the page's shortcuts).
+    inputEnabled: false,
+    inputQueue: '',
+    inputTimer: null
 };
 
 // WTS prints its own ANSI colours, but a handful of lines are ours; keep the
@@ -389,6 +394,7 @@ async function checkBackendStatus() {
 
             // Reconnected mid-run: reconstruct live progress from restored selection.
             state.execRunning = true;
+            setTerminalInputEnabled(true);
             state.runOrder = Array.from(state.selectedTests);
             state.runStatusMap = {};
             renderLiveProgress();
@@ -1527,7 +1533,7 @@ function initTerminal() {
         // the \r-only progress frames behave.
         convertEol: true,
         cursorBlink: false,
-        disableStdin: true,     // output-only view; input stays in the config UI
+        disableStdin: true,     // released by setTerminalInputEnabled() during a run
         scrollback: 20000,      // long batches: keep plenty of history
         fontSize: 12.5,
         fontFamily: getComputedStyle(document.body).getPropertyValue('--font-mono').trim() || 'monospace',
@@ -1552,9 +1558,50 @@ function initTerminal() {
     }
     window.addEventListener('resize', fitTerminal);
 
-    // Clicking the terminal should not steal the page's keyboard shortcuts.
-    term.attachCustomKeyEventHandler(() => false);
+    // Keystrokes belong to the runner only while it is running; otherwise xterm
+    // leaves the event to the page (shortcuts, selection) as it did before.
+    term.attachCustomKeyEventHandler(() => terminal.inputEnabled);
+    term.onData(data => queueTerminalInput(data));
     return true;
+}
+
+// WTS has cases that block on a prompt, and the console is the only channel back
+// into the process. Keys are batched rather than POSTed one at a time: a paste
+// or a fast typist would otherwise open a request per character.
+function setTerminalInputEnabled(enabled) {
+    terminal.inputEnabled = !!enabled && terminal.ready;
+    const hint = document.getElementById('terminal-input-hint');
+    if (hint) hint.classList.toggle('visible', terminal.inputEnabled);
+    if (!terminal.ready) return;
+
+    terminal.term.options.disableStdin = !terminal.inputEnabled;
+    terminal.term.options.cursorBlink = terminal.inputEnabled;
+}
+
+function queueTerminalInput(data) {
+    if (!terminal.inputEnabled || !data) return;
+    terminal.inputQueue += data;
+    if (terminal.inputTimer) return;
+    terminal.inputTimer = setTimeout(flushTerminalInput, 25);
+}
+
+async function flushTerminalInput() {
+    terminal.inputTimer = null;
+    const data = terminal.inputQueue;
+    terminal.inputQueue = '';
+    if (!data) return;
+
+    const res = await apiFetch('/api/run/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: data })
+    });
+    if (res && res.error) {
+        // The run ended between the keystroke and the request, or the write
+        // failed: stop offering input instead of retrying for every key.
+        console.warn('Console input not delivered:', res.error);
+        setTerminalInputEnabled(false);
+    }
 }
 
 function fitTerminal() {
@@ -1681,6 +1728,7 @@ document.getElementById('start-testing-btn').addEventListener('click', async () 
         state.runOrder = tests.slice();
         state.runStatusMap = {};
         state.execRunning = true;
+        setTerminalInputEnabled(true);
         renderLiveProgress();
         setExecView('progress');
 
@@ -1735,6 +1783,7 @@ function startConsoleOutputSSE() {
 
         // Run finished: refresh final per-case statuses (no more "running").
         state.execRunning = false;
+        setTerminalInputEnabled(false);
         scanAnalyticsData(true); // silent scan
         syncExecStatsFromLogs();
         renderLiveProgress();

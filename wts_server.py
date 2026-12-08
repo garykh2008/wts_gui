@@ -49,6 +49,10 @@ OUTPUT_HISTORY_KEEP = 150000
 OUTPUT_TEXT_LINES = []
 OUTPUT_TEXT_MAX = 20000
 IS_RUNNING = False
+# Where keystrokes typed into the browser terminal go while a run is active: a
+# (kind, handle) pair for the running child, or None when no run can take input.
+# kind is "fd" (POSIX PTY master), "str" (pywinpty / text-mode stdin) or "bytes".
+RUNNER_INPUT = None
 # Snapshot of log-folder names present when the current run started, used to
 # scope "current run only" analytics to genuinely new folders (replaces the
 # fragile time.time()-3.0 heuristic).
@@ -874,8 +878,38 @@ def _read_pty_output(fd, proc):
         _append_output(pending)
 
 
+def write_runner_input(text):
+    """Forward keyboard input from the browser to the running test process.
+
+    Some WTS cases stop and wait for an answer (a line of text, a y/n), and that
+    only works when the child's stdin is reachable from the UI. Returns an error
+    string, or None when the text was handed over.
+    """
+    if not text:
+        return None
+    with RUNNER_LOCK:
+        sink = RUNNER_INPUT
+    if sink is None:
+        return "No active test run is waiting for input"
+
+    kind, handle = sink
+    try:
+        if kind == "fd":
+            os.write(handle, text.encode("utf-8", errors="replace"))
+        elif kind == "str":
+            handle.write(text)
+            handle.flush()
+        else:
+            handle.write(text.encode("utf-8", errors="replace"))
+            handle.flush()
+    except Exception as e:
+        logger.warning(f"Failed to forward terminal input: {e}")
+        return f"Could not send input to the running test: {e}"
+    return None
+
+
 def run_tests_thread(cmd, use_wsl, cwd=None):
-    global ACTIVE_SUBPROCESS, IS_RUNNING
+    global ACTIVE_SUBPROCESS, IS_RUNNING, RUNNER_INPUT
 
     cmd_to_run = cmd
     # True when the child runs inside WSL, where it needs the PTY wrapper (see
@@ -902,7 +936,8 @@ def run_tests_thread(cmd, use_wsl, cwd=None):
     proc, master_fd = (None, None)
     if wsl_pty_cmd:
         ACTIVE_SUBPROCESS = subprocess.Popen(
-            wsl_pty_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            wsl_pty_cmd, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=False, bufsize=0,
             env=env,
             cwd=cwd,
@@ -916,15 +951,18 @@ def run_tests_thread(cmd, use_wsl, cwd=None):
         if proc is not None and master_fd is None and wsl_pty_cmd:
             # Pipe from wsl.exe that already carries VT sequences; chunk on CR/LF
             # so redraws reach the browser one at a time.
+            RUNNER_INPUT = ("bytes", proc.stdin)
             _read_pipe_chunks(proc.stdout)
             proc.wait()
         elif proc is not None and master_fd is not None:
             ACTIVE_SUBPROCESS = proc
+            RUNNER_INPUT = ("fd", master_fd)
             _read_pty_output(master_fd, proc)
             proc.wait()
         elif proc is not None:
             # pywinpty process: no fd, read through its own interface.
             ACTIVE_SUBPROCESS = proc
+            RUNNER_INPUT = ("str", proc)
             pending = ""
             while proc.isalive():
                 try:
@@ -938,12 +976,14 @@ def run_tests_thread(cmd, use_wsl, cwd=None):
             proc.wait()
         else:
             ACTIVE_SUBPROCESS = subprocess.Popen(
-                cmd_to_run, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                cmd_to_run, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1,
                 env=env,
                 cwd=cwd,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
             )
+            RUNNER_INPUT = ("str", ACTIVE_SUBPROCESS.stdin)
 
             for line in iter(ACTIVE_SUBPROCESS.stdout.readline, ''):
                 if line:
@@ -966,6 +1006,7 @@ def run_tests_thread(cmd, use_wsl, cwd=None):
         with RUNNER_LOCK:
             IS_RUNNING = False
             ACTIVE_SUBPROCESS = None
+            RUNNER_INPUT = None
 
 def find_paired_wireless_ip_index(config_data, agent_idx):
     if agent_idx < 0 or agent_idx >= len(config_data):
@@ -2156,6 +2197,12 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                             IS_RUNNING = False
                         response_data = {"error": f"Failed to start test execution: {e}"}
                     
+            elif path == "/api/run/input":
+                # Keyboard input typed into the console while a case waits for an
+                # answer. Empty data is a no-op so a stray event cannot error.
+                err = write_runner_input(body.get("data", ""))
+                response_data = {"error": err} if err else {"success": True}
+
             elif path == "/api/stop":
                 with RUNNER_LOCK:
                     proc = ACTIVE_SUBPROCESS if IS_RUNNING else None
