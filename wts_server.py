@@ -51,7 +51,8 @@ OUTPUT_TEXT_MAX = 20000
 IS_RUNNING = False
 # Where keystrokes typed into the browser terminal go while a run is active: a
 # (kind, handle) pair for the running child, or None when no run can take input.
-# kind is "fd" (POSIX PTY master), "str" (pywinpty / text-mode stdin) or "bytes".
+# kind is "fd" (POSIX PTY master), "winpty" (pywinpty console), "str"/"bytes"
+# (text / binary stdin pipe, which needs CR converted to a line ending).
 RUNNER_INPUT = None
 # Snapshot of log-folder names present when the current run started, used to
 # scope "current run only" analytics to genuinely new folders (replaces the
@@ -836,13 +837,36 @@ def _read_pipe_chunks(pipe):
 
     Used for the WSL path, where wsl.exe is a plain pipe but the bytes already
     contain the PTY's escape sequences."""
+    import queue
+
+    # A prompt is written without a trailing newline and then the child blocks,
+    # so a plain blocking read would not deliver it until something else happens
+    # (the next step). Pump the pipe from a thread and flush on idle instead.
+    incoming = queue.Queue()
+
+    def pump():
+        while True:
+            try:
+                data = pipe.read(4096)
+            except (OSError, ValueError):
+                break
+            if not data:
+                break
+            incoming.put(data)
+        incoming.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+
     pending = ""
     while True:
         try:
-            data = pipe.read(4096)
-        except (OSError, ValueError):
-            break
-        if not data:
+            data = incoming.get(timeout=0.15)
+        except queue.Empty:
+            if pending:
+                _append_output(pending)
+                pending = ""
+            continue
+        if data is None:
             break
         pending = _flush_chunks(pending + data.decode("utf-8", errors="replace"))
     if pending:
@@ -865,6 +889,11 @@ def _read_pty_output(fd, proc):
         if not ready:
             if proc.poll() is not None:
                 break
+            # Same reason as above: a question the runner is waiting on has no
+            # trailing newline, so an idle moment is the only time to show it.
+            if pending:
+                _append_output(pending)
+                pending = ""
             continue
         try:
             data = os.read(fd, 65536)
@@ -893,14 +922,21 @@ def write_runner_input(text):
         return "No active test run is waiting for input"
 
     kind, handle = sink
+    logger.info(f"Console input ({kind}): {text!r}")
+    # The browser sends CR for Enter. A cooked terminal would translate it, but a
+    # runner that reads byte-wise (its own raw mode) waits for LF forever, so send
+    # LF explicitly -- it satisfies both. A Windows console wants the CR kept.
+    line = text if kind == "winpty" else text.replace("\r", "\n")
     try:
         if kind == "fd":
-            os.write(handle, text.encode("utf-8", errors="replace"))
-        elif kind == "str":
-            handle.write(text)
-            handle.flush()
+            os.write(handle, line.encode("utf-8", errors="replace"))
+        elif kind == "winpty":
+            handle.write(line)
         else:
-            handle.write(text.encode("utf-8", errors="replace"))
+            if kind == "str":
+                handle.write(line)
+            else:
+                handle.write(line.encode("utf-8", errors="replace"))
             handle.flush()
     except Exception as e:
         logger.warning(f"Failed to forward terminal input: {e}")
@@ -962,7 +998,7 @@ def run_tests_thread(cmd, use_wsl, cwd=None):
         elif proc is not None:
             # pywinpty process: no fd, read through its own interface.
             ACTIVE_SUBPROCESS = proc
-            RUNNER_INPUT = ("str", proc)
+            RUNNER_INPUT = ("winpty", proc)
             pending = ""
             while proc.isalive():
                 try:
