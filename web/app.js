@@ -1576,6 +1576,9 @@ function setTerminalInputEnabled(enabled) {
 
     terminal.term.options.disableStdin = !terminal.inputEnabled;
     terminal.term.options.cursorBlink = terminal.inputEnabled;
+    // Take the keyboard when input opens: a prompt is usually answered while the
+    // run is still starting, and needing a click first reads as "typing is dead".
+    if (terminal.inputEnabled) terminal.term.focus();
 }
 
 function queueTerminalInput(data) {
@@ -1599,7 +1602,7 @@ async function flushTerminalInput() {
     if (res && res.error) {
         // The run ended between the keystroke and the request, or the write
         // failed: stop offering input instead of retrying for every key.
-        console.warn('Console input not delivered:', res.error);
+        showNotification(`Console input not delivered: ${res.error}`, 'orange');
         setTerminalInputEnabled(false);
     }
 }
