@@ -66,6 +66,7 @@ EDITABLE_SETTINGS = {
     "log_filter_date",
     "result_filter_date",
     "compare_filter_date",
+    "tms_upload_timeout",
 }
 
 import time
@@ -245,16 +246,35 @@ def set_tms_upload_enabled(tms_conf_path, enabled):
         logger.error(f"Failed to set TMS upload enabled={enabled}: {e}")
         return False
 
-# TmsClient jobs upload one test case and can hand off to the portal, so allow
-# well beyond the usual few seconds before giving up.
-TMS_UPLOAD_TIMEOUT = 180
+# TmsClient uploads every log file of the case (wireshark .pcap included) over
+# FTP before it reports back, so a big log needs far longer than a normal
+# command. Overridable via the tms_upload_timeout session setting (seconds).
+TMS_UPLOAD_TIMEOUT_DEFAULT = 600
+TMS_UPLOAD_TIMEOUT_MIN = 30
+TMS_UPLOAD_TIMEOUT_MAX = 7200
 
-def upload_tms_result(program, test_case_id):
+def parse_tms_upload_timeout(value):
+    """Coerce a setting/body value to seconds, or None when it is unusable."""
+    try:
+        secs = int(float(value))
+    except (TypeError, ValueError):
+        return None
+    if secs <= 0:
+        return None
+    return max(TMS_UPLOAD_TIMEOUT_MIN, min(TMS_UPLOAD_TIMEOUT_MAX, secs))
+
+def get_tms_upload_timeout():
+    secs = parse_tms_upload_timeout(SESSION_SETTINGS.get("tms_upload_timeout"))
+    return secs if secs is not None else TMS_UPLOAD_TIMEOUT_DEFAULT
+
+def upload_tms_result(program, test_case_id, timeout_sec=None):
     """Run TmsClient -wfaStaffManualRun for one case and report the outcome.
 
     TmsClient only uploads while Sync with TMS Portal is on, so when the user
     has it switched off (common while debugging) it is turned on just for this
     run and restored to disabled afterwards.
+
+    timeout_sec overrides the saved setting for this one run.
 
     Returns the response dict; never raises.
     """
@@ -276,12 +296,14 @@ def upload_tms_result(program, test_case_id):
         # Native Linux TmsClient build on Windows -> run it through WSL.
         cmd_to_run = ["wsl.exe", to_wsl_path(tms_exe)] + cmd[1:]
 
-    logger.info(f"Manual TMS upload: {' '.join(cmd)} (cwd={bin_dir}, enabled_for_run={not was_enabled})")
+    timeout = parse_tms_upload_timeout(timeout_sec) or get_tms_upload_timeout()
+    logger.info(f"Manual TMS upload: {' '.join(cmd)} (cwd={bin_dir}, timeout={timeout}s, "
+                f"enabled_for_run={not was_enabled})")
     result = None
     try:
         proc = subprocess.run(
             cmd_to_run, cwd=bin_dir, capture_output=True, text=True,
-            timeout=TMS_UPLOAD_TIMEOUT,
+            timeout=timeout,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
         )
         output = ((proc.stdout or "") + (proc.stderr or "")).strip()
@@ -294,7 +316,8 @@ def upload_tms_result(program, test_case_id):
                 "output": output[-4000:],
             }
     except subprocess.TimeoutExpired:
-        result = {"error": f"TmsClient timed out after {TMS_UPLOAD_TIMEOUT}s"}
+        result = {"error": f"TmsClient timed out after {timeout}s "
+                           f"(raise the timeout in the upload dialog for larger logs)"}
     except Exception as e:
         result = {"error": f"Failed to run TmsClient: {e}"}
     finally:
@@ -1917,7 +1940,9 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                     response_data = {"error": "Could not determine ProgramName / TestCaseId. "
                                               "Pick a row with a log folder, or supply them explicitly."}
                 else:
-                    response_data = upload_tms_result(program, test_case_id)
+                    # The dialog's timeout field is what the user sees, so use it
+                    # for this run even if the saved setting differs.
+                    response_data = upload_tms_result(program, test_case_id, body.get("timeoutSec"))
 
             elif path == "/api/logs/delete-file":
                 folder = body.get("folder", "")
@@ -2183,6 +2208,10 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                             if value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(value)):
                                 continue
                             value = str(value) if value else ""
+                        elif key == "tms_upload_timeout":
+                            value = parse_tms_upload_timeout(value)
+                            if value is None:
+                                continue
                         SESSION_SETTINGS[key] = value
                         applied[key] = value
                     save_session()

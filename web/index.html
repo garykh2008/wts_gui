@@ -863,6 +863,11 @@
                 <input type="text" id="tms-upload-testcaseid" class="form-control">
             </div>
             <div class="form-group">
+                <label class="form-label">Timeout (minutes)</label>
+                <input type="number" id="tms-upload-timeout" class="form-control" min="1" max="120" step="1"
+                       title="Large wireshark logs take longer to upload — raise this when the upload times out.">
+            </div>
+            <div class="form-group">
                 <label class="form-label">Command</label>
                 <textarea id="tms-upload-command" class="raw-code-view" rows="2" readonly></textarea>
             </div>

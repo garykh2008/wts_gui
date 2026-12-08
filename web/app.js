@@ -352,6 +352,10 @@ async function checkBackendStatus() {
                 // Set default to today
                 document.getElementById('analytics-date-input').value = new Date().toISOString().split('T')[0];
             }
+            const savedTmsTimeout = parseInt(res.settings.tms_upload_timeout, 10);
+            if (savedTmsTimeout > 0) {
+                setTmsUploadTimeoutField(savedTmsTimeout);
+            }
         }
 
         // Load saved config presets into the quick-switch dropdown.
@@ -2903,6 +2907,30 @@ function deriveTmsUploadArgs(folder) {
 
 let tmsUploadTarget = null;
 
+// Mirrors TMS_UPLOAD_TIMEOUT_DEFAULT in wts_server.py; the dialog field wins for
+// the next upload and is also what gets persisted as the new default.
+const TMS_UPLOAD_TIMEOUT_DEFAULT_MIN = 10;
+
+function tmsUploadTimeoutSeconds() {
+    const el = document.getElementById('tms-upload-timeout');
+    const minutes = parseFloat(el.value);
+    return Math.round((isFinite(minutes) && minutes > 0 ? minutes : TMS_UPLOAD_TIMEOUT_DEFAULT_MIN) * 60);
+}
+
+function setTmsUploadTimeoutField(seconds) {
+    const el = document.getElementById('tms-upload-timeout');
+    el.value = Math.round(seconds / 60) || TMS_UPLOAD_TIMEOUT_DEFAULT_MIN;
+}
+
+document.getElementById('tms-upload-timeout').addEventListener('change', async () => {
+    setTmsUploadTimeoutField(tmsUploadTimeoutSeconds());
+    await apiFetch('/api/settings/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ settings: { tms_upload_timeout: tmsUploadTimeoutSeconds() } })
+    });
+});
+
 function tmsUploadCommandPreview() {
     const program = document.getElementById('tms-upload-program').value.trim();
     const caseId = document.getElementById('tms-upload-testcaseid').value.trim();
@@ -2923,6 +2951,9 @@ function openTmsUploadModal(item) {
     document.getElementById('tms-upload-testcaseid').value = derived ? derived.testCaseId : '';
     document.getElementById('tms-upload-output-wrap').style.display = 'none';
     document.getElementById('tms-upload-output').value = '';
+    if (!document.getElementById('tms-upload-timeout').value) {
+        setTmsUploadTimeoutField(TMS_UPLOAD_TIMEOUT_DEFAULT_MIN * 60);
+    }
     refreshTmsUploadPreview();
 
     const btn = document.getElementById('tms-upload-confirm-btn');
@@ -2955,7 +2986,7 @@ document.getElementById('tms-upload-confirm-btn').addEventListener('click', asyn
     const res = await apiFetch('/api/tms/upload-last-result', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ program: program, testCaseId: caseId })
+        body: JSON.stringify({ program: program, testCaseId: caseId, timeoutSec: tmsUploadTimeoutSeconds() })
     });
 
     btn.disabled = false;
