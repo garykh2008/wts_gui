@@ -2197,10 +2197,9 @@ function renderLogWithHighlight(container, text, highlightRe) {
 // Fill the preview modal from a server-side log file. Shared by the Analytics
 // result rows and the Logs tab so both behave the same.
 //
-// Switching files inside one run folder keeps the reading position: each file
-// remembers its own scroll offset, and a file seen for the first time inherits
-// the offset of the one being left (clamped by the browser to its own length).
-// A log from a different folder opens at the top.
+// A file that was open before keeps its reading position across switches; one
+// opened for the first time lands at the end of the file, where a run's latest
+// lines are. A result log still jumps to its "Final Test Result" line.
 //
 // Returns {ok, firstMatchId}; ok is false when the file could not be read.
 const LOG_VIEW_SCROLL = new Map();   // "folder/file" -> scrollTop
@@ -2224,8 +2223,6 @@ async function loadLogFileIntoView(folder, fileName, opts = {}) {
     const key = `${folder}/${fileName}`;
     // Stash where the outgoing file was before its text is replaced.
     if (LOG_VIEW_KEY) LOG_VIEW_SCROLL.set(LOG_VIEW_KEY, content.scrollTop);
-    const previousFolder = LOG_VIEW_KEY ? LOG_VIEW_KEY.slice(0, LOG_VIEW_KEY.lastIndexOf('/')) : null;
-    const inherited = previousFolder === folder ? content.scrollTop : 0;
 
     let firstMatchId = null;
     if (opts.highlight) {
@@ -2238,9 +2235,14 @@ async function loadLogFileIntoView(folder, fileName, opts = {}) {
     content.classList.toggle('wrap-text', localStorage.getItem('log_wrap_text') === 'true');
     applyLogMaximizeState();
 
+    // A new file starts at its end; the browser clamps anything oversized. Done
+    // in a frame because the caller may still be opening the modal, and a hidden
+    // element has no scrollHeight to scroll to.
     const remembered = LOG_VIEW_SCROLL.get(key);
-    content.scrollTop = remembered !== undefined ? remembered : inherited;
     LOG_VIEW_KEY = key;
+    requestAnimationFrame(() => {
+        content.scrollTop = remembered !== undefined ? remembered : content.scrollHeight;
+    });
 
     document.getElementById('log-view-copy-btn').onclick = () => {
         navigator.clipboard.writeText(text).then(() => showNotification('Logs copied to clipboard.', 'green'));
