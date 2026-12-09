@@ -2194,38 +2194,98 @@ function renderLogWithHighlight(container, text, highlightRe) {
     return firstMatchId;
 }
 
-// Open the log file for a specific test-case result and jump to the result line.
-async function openLogForResult(caseName, logFolder) {
-    const fileName = `log_${caseName}.log`;
-    const url = `/api/logs/view?folder=${encodeURIComponent(logFolder)}&file=${encodeURIComponent(fileName)}`;
-
+// Fill the preview modal from a server-side log file. Shared by the Analytics
+// result rows and the Logs tab so both behave the same.
+// Returns {ok, firstMatchId}; ok is false when the file could not be read.
+async function loadLogFileIntoView(folder, fileName, opts = {}) {
+    const url = `/api/logs/view?folder=${encodeURIComponent(folder)}&file=${encodeURIComponent(fileName)}`;
     let text;
     try {
         const res = await fetch(url);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         text = await res.text();
     } catch (e) {
-        showNotification(`Could not open log for ${caseName}.`, 'red');
-        return;
+        showNotification(`Could not open ${fileName}.`, 'red');
+        return { ok: false, firstMatchId: null };
     }
 
-    document.getElementById('log-view-title').innerText = `Log: ${logFolder}/${fileName}`;
+    document.getElementById('log-view-title').innerText = `${opts.titlePrefix || 'Log'}: ${folder}/${fileName}`;
 
     const content = document.getElementById('log-view-content');
-    const firstMatchId = renderLogWithHighlight(content, text, /final test result/i);
+    let firstMatchId = null;
+    if (opts.highlight) {
+        firstMatchId = renderLogWithHighlight(content, text, opts.highlight);
+    } else {
+        content.innerText = text;
+    }
 
     // Match the logs-tab modal behaviour: wrap + remembered maximize state.
-    const storedWrap = localStorage.getItem('log_wrap_text') === 'true';
-    content.classList.toggle('wrap-text', storedWrap);
+    content.classList.toggle('wrap-text', localStorage.getItem('log_wrap_text') === 'true');
     applyLogMaximizeState();
 
     document.getElementById('log-view-copy-btn').onclick = () => {
         navigator.clipboard.writeText(text).then(() => showNotification('Logs copied to clipboard.', 'green'));
     };
 
+    return { ok: true, firstMatchId };
+}
+
+// Offer every other file in the run folder from inside the preview, so
+// sniffer_ctrl.log or a sibling case's log does not require a trip to the Logs
+// tab. `caseHint` keeps the capture menu pointed at this case's captures.
+async function setupLogFileSwitcher(folder, currentFile, caseHint) {
+    const wrap = document.getElementById('log-view-file-wrap');
+    const select = document.getElementById('log-view-file-select');
+    wrap.style.display = 'none';
+    select.innerHTML = '';
+    select.onchange = null;
+    if (!folder) return;
+
+    const res = await apiFetch(`/api/logs/files?folder=${encodeURIComponent(folder)}`);
+    if (!res || res.error || !res.files) return;
+
+    // pcap entries are binary; the capture menu already handles those.
+    const files = res.files.filter(f => /\.(log|txt)$/i.test(f.name));
+    if (files.length === 0) return;
+
+    files.forEach(f => {
+        const opt = document.createElement('option');
+        opt.value = f.name;
+        opt.innerText = f.name;
+        select.appendChild(opt);
+    });
+    // The file we opened may not be listed (e.g. an unusual extension).
+    if (!files.some(f => f.name === currentFile)) {
+        const opt = document.createElement('option');
+        opt.value = currentFile;
+        opt.innerText = currentFile;
+        select.insertBefore(opt, select.firstChild);
+    }
+    select.value = currentFile;
+    wrap.style.display = '';
+
+    select.onchange = async () => {
+        const picked = select.value;
+        const { ok } = await loadLogFileIntoView(folder, picked, { titlePrefix: 'Log' });
+        if (!ok) return;
+        setupCaptureButton(folder, caseHint);
+        lucide.createIcons();
+    };
+}
+
+// Open the log file for a specific test-case result and jump to the result line.
+async function openLogForResult(caseName, logFolder) {
+    const fileName = `log_${caseName}.log`;
+    const { ok, firstMatchId } = await loadLogFileIntoView(logFolder, fileName, {
+        titlePrefix: 'Log',
+        highlight: /final test result/i
+    });
+    if (!ok) return;
+
     openModal('log-view-modal');
-    // Offer the packet captures sitting in the same log folder.
+    // Offer the packet captures and sibling logs sitting in the same log folder.
     setupCaptureButton(logFolder, caseName);
+    setupLogFileSwitcher(logFolder, fileName, caseName);
     lucide.createIcons();
 
     // Scroll to the result line once the modal is laid out.
@@ -2708,34 +2768,17 @@ async function openLogFileDetails(fileName) {
         }
     } else {
         // For log text files, show beautiful preview modal inline
-        const url = `/api/logs/view?folder=${encodeURIComponent(state.activeLogFolder)}&file=${encodeURIComponent(fileName)}`;
-        const text = await fetch(url).then(res => res.text());
-        
-        document.getElementById('log-view-title').innerText = `Log Preview: ${state.activeLogFolder}/${fileName}`;
-        document.getElementById('log-view-content').innerText = text;
-        
-        // Apply the remembered maximize state when opening
-        applyLogMaximizeState();
+        const { ok } = await loadLogFileIntoView(state.activeLogFolder, fileName, {
+            titlePrefix: 'Log Preview'
+        });
+        if (!ok) return;
 
-        // Apply wrap text state
-        const storedWrap = localStorage.getItem('log_wrap_text') === 'true';
-        if (storedWrap) {
-            document.getElementById('log-view-content').classList.add('wrap-text');
-        } else {
-            document.getElementById('log-view-content').classList.remove('wrap-text');
-        }
-        
-        // Setup copy button
-        document.getElementById('log-view-copy-btn').onclick = () => {
-            navigator.clipboard.writeText(text).then(() => {
-                showNotification('Logs copied to clipboard.', 'green');
-            });
-        };
-        
         openModal('log-view-modal');
-        // Offer captures from the same folder (hint with this log's case name).
+        // Offer captures and sibling logs from the same folder (hint with this
+        // log's case name).
         const caseHint = fileName.replace(/^log_/i, '').replace(/\.[^.]+$/, '');
         setupCaptureButton(state.activeLogFolder, caseHint);
+        setupLogFileSwitcher(state.activeLogFolder, fileName, caseHint);
         lucide.createIcons();
     }
 }

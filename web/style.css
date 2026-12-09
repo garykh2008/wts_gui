@@ -1406,6 +1406,20 @@ a {
     font-weight: 600;
 }
 
+/* File picker in the log preview modal header: jump between the files of a run
+   folder (sniffer_ctrl.log, each case's own log) without the Logs tab. */
+#log-view-file-select {
+    max-width: 230px;
+    padding: 0.25rem 0.5rem;
+    font-size: 0.78rem;
+    font-family: var(--font-mono);
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    cursor: pointer;
+}
+
 /* Packet-capture picker dropdown in the log preview modal */
 .capture-menu {
     position: absolute;
