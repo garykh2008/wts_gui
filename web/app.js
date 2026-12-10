@@ -2078,6 +2078,9 @@ function renderAnalyticsTable(results) {
                 ${item.logFolder ? `<button class="btn btn-secondary btn-xs icon-only open-result-log-btn" title="Open this test's log">
                     <i data-lucide="file-text"></i>
                 </button>` : ''}
+                ${item.logFolder ? `<button class="btn btn-secondary btn-xs icon-only zip-result-row-btn" title="Download this run's logs as a ZIP">
+                    <i data-lucide="file-archive"></i>
+                </button>` : ''}
                 ${item.logFolder ? `<button class="btn btn-secondary btn-xs icon-only tms-upload-row-btn" title="Upload this result to TMS">
                     <i data-lucide="upload-cloud"></i>
                 </button>` : ''}
@@ -2098,6 +2101,9 @@ function renderAnalyticsTable(results) {
         if (item.logFolder) {
             tr.querySelector('.open-result-log-btn').addEventListener('click', () => {
                 openLogForResult(item.case, item.logFolder);
+            });
+            tr.querySelector('.zip-result-row-btn').addEventListener('click', () => {
+                downloadFolderZip(item.logFolder);
             });
             tr.querySelector('.tms-upload-row-btn').addEventListener('click', () => {
                 openTmsUploadModal(item);
@@ -2209,6 +2215,7 @@ function renderLogWithHighlight(container, text, highlightRe) {
 // Returns {ok, firstMatchId}; ok is false when the file could not be read.
 const LOG_VIEW_SCROLL = new Map();   // "folder/file" -> scrollTop
 let LOG_VIEW_KEY = null;             // file currently rendered in the modal
+let LOG_VIEW_FOLDER = null;          // run folder it belongs to (for the ZIP button)
 
 async function loadLogFileIntoView(folder, fileName, opts = {}) {
     const url = `/api/logs/view?folder=${encodeURIComponent(folder)}&file=${encodeURIComponent(fileName)}`;
@@ -2248,6 +2255,12 @@ async function loadLogFileIntoView(folder, fileName, opts = {}) {
     if (opts.highlight) LOG_VIEW_SCROLL.delete(key);
     const remembered = opts.highlight ? undefined : LOG_VIEW_SCROLL.get(key);
     LOG_VIEW_KEY = key;
+    LOG_VIEW_FOLDER = folder;
+    const zipBtn = document.getElementById('log-view-zip-btn');
+    if (zipBtn) {
+        zipBtn.style.display = folder ? '' : 'none';
+        zipBtn.title = `Download ${folder} as a ZIP`;
+    }
     requestAnimationFrame(() => {
         const match = firstMatchId && document.getElementById(firstMatchId);
         if (match) {
@@ -2429,21 +2442,24 @@ document.getElementById('hide-excluded-checkbox').addEventListener('change', () 
 // Compress a set of run folders server-side and hand the archive to the browser.
 // Shared by the Logs tab, the Analytics table and the vendor matrix so all three
 // export the same way.
-async function downloadFoldersAsZip(folders, namePrefix) {
+// `name` is either a full archive name ("<folder>.zip") or a prefix that gets the
+// date appended, so a single run's archive is named after the folder.
+async function downloadFoldersAsZip(folders, name) {
     const unique = Array.from(new Set((folders || []).filter(Boolean)));
     if (unique.length === 0) {
         showNotification('No log folders to download.', 'orange');
         return false;
     }
 
+    const today = new Date().toISOString().split('T')[0];
+    const outputName = !name ? `logs_${today}.zip`
+        : (/\.zip$/i.test(name) ? name : `${name}_${today}.zip`);
+
     showNotification(`Compressing ${unique.length} log folder(s)...`, 'blue');
     const res = await apiFetch('/api/logs/zip', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            folders: unique,
-            outputName: `${namePrefix || 'logs'}_${new Date().toISOString().split('T')[0]}.zip`
-        })
+        body: JSON.stringify({ folders: unique, outputName: outputName })
     });
 
     if (!res || !res.success || !res.downloadUrl) {
@@ -2460,6 +2476,19 @@ async function downloadFoldersAsZip(folders, namePrefix) {
 // Download every visible result's logs in one archive.
 document.getElementById('analytics-zip-btn').addEventListener('click', () => {
     downloadFoldersAsZip(state.analyticsVisible.map(item => item.logFolder), 'analytics_logs');
+});
+
+// Zip a single run folder — the case you opened rather than the whole table.
+function downloadFolderZip(folder) {
+    if (!folder) {
+        showNotification('No log folder to download.', 'orange');
+        return;
+    }
+    downloadFoldersAsZip([folder], `${folder}.zip`);
+}
+
+document.getElementById('log-view-zip-btn').addEventListener('click', () => {
+    downloadFolderZip(LOG_VIEW_FOLDER);
 });
 
 // Export a styled .xlsx report showing each test case's result per vendor,
