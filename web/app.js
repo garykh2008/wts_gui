@@ -2177,21 +2177,23 @@ function openHistoryModal(testCaseName, history) {
 }
 
 // Render log text into a container, escaping it and highlighting lines that
-// match `highlightRe`. Returns the DOM id of the first highlighted line (or null).
+// match `highlightRe`. Returns the DOM id of the LAST highlighted line: a log
+// can mention the result earlier (summaries, retries) and the final one is the
+// line worth landing on.
 function renderLogWithHighlight(container, text, highlightRe) {
     const lines = text.split('\n');
-    let firstMatchId = null;
+    let lastMatchId = null;
     const parts = lines.map((ln, i) => {
         const safe = esc(ln);
         if (highlightRe && highlightRe.test(ln)) {
             const id = `logmatch-${i}`;
-            if (firstMatchId === null) firstMatchId = id;
+            lastMatchId = id;
             return `<span id="${id}" class="log-hl">${safe}</span>`;
         }
         return safe;
     });
     container.innerHTML = parts.join('\n');
-    return firstMatchId;
+    return lastMatchId;
 }
 
 // Fill the preview modal from a server-side log file. Shared by the Analytics
@@ -2199,7 +2201,8 @@ function renderLogWithHighlight(container, text, highlightRe) {
 //
 // A file that was open before keeps its reading position across switches; one
 // opened for the first time lands at the end of the file, where a run's latest
-// lines are. A result log still jumps to its "Final Test Result" line.
+// lines are. A result log (opened with `highlight`) always lands on its last
+// "Final Test Result" line instead, ignoring any stale position.
 //
 // Returns {ok, firstMatchId}; ok is false when the file could not be read.
 const LOG_VIEW_SCROLL = new Map();   // "folder/file" -> scrollTop
@@ -2235,13 +2238,21 @@ async function loadLogFileIntoView(folder, fileName, opts = {}) {
     content.classList.toggle('wrap-text', localStorage.getItem('log_wrap_text') === 'true');
     applyLogMaximizeState();
 
-    // A new file starts at its end; the browser clamps anything oversized. Done
-    // in a frame because the caller may still be opening the modal, and a hidden
-    // element has no scrollHeight to scroll to.
-    const remembered = LOG_VIEW_SCROLL.get(key);
+    // A result log ignores whatever offset was remembered for it and lands on the
+    // highlighted result line; everything else keeps its own position, and a file
+    // seen for the first time starts at the end. Scrolling happens in a frame
+    // because the caller may still be opening the modal, and a hidden element has
+    // no scrollHeight to scroll to.
+    if (opts.highlight) LOG_VIEW_SCROLL.delete(key);
+    const remembered = opts.highlight ? undefined : LOG_VIEW_SCROLL.get(key);
     LOG_VIEW_KEY = key;
     requestAnimationFrame(() => {
-        content.scrollTop = remembered !== undefined ? remembered : content.scrollHeight;
+        const match = firstMatchId && document.getElementById(firstMatchId);
+        if (match) {
+            match.scrollIntoView({ block: 'center' });
+        } else {
+            content.scrollTop = remembered !== undefined ? remembered : content.scrollHeight;
+        }
     });
 
     document.getElementById('log-view-copy-btn').onclick = () => {
@@ -2294,10 +2305,11 @@ async function setupLogFileSwitcher(folder, currentFile, caseHint) {
     };
 }
 
-// Open the log file for a specific test-case result and jump to the result line.
+// Open the log file for a specific test-case result. The loader lands on the
+// result line itself.
 async function openLogForResult(caseName, logFolder) {
     const fileName = `log_${caseName}.log`;
-    const { ok, firstMatchId } = await loadLogFileIntoView(logFolder, fileName, {
+    const { ok } = await loadLogFileIntoView(logFolder, fileName, {
         titlePrefix: 'Log',
         highlight: /final test result/i
     });
@@ -2308,14 +2320,6 @@ async function openLogForResult(caseName, logFolder) {
     setupCaptureButton(logFolder, caseName);
     setupLogFileSwitcher(logFolder, fileName, caseName);
     lucide.createIcons();
-
-    // Scroll to the result line once the modal is laid out.
-    if (firstMatchId) {
-        requestAnimationFrame(() => {
-            const el = document.getElementById(firstMatchId);
-            if (el) el.scrollIntoView({ block: 'center' });
-        });
-    }
 }
 
 // Apply the remembered maximize state to the log preview modal. Defaults to
