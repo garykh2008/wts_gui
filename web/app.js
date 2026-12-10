@@ -2118,6 +2118,8 @@ function renderAnalyticsTable(results) {
     // Uploading needs a row with a log folder to derive the TmsClient args from.
     document.getElementById('tms-upload-btn').disabled =
         !state.analyticsVisible.some(r => r.logFolder);
+    document.getElementById('analytics-zip-btn').disabled =
+        !state.analyticsVisible.some(r => r.logFolder);
     
     lucide.createIcons();
     
@@ -2424,6 +2426,42 @@ document.addEventListener('click', (e) => {
 document.getElementById('hide-nt-checkbox').addEventListener('change', () => scanAnalyticsData(true));
 document.getElementById('hide-excluded-checkbox').addEventListener('change', () => scanAnalyticsData(true));
 
+// Compress a set of run folders server-side and hand the archive to the browser.
+// Shared by the Logs tab, the Analytics table and the vendor matrix so all three
+// export the same way.
+async function downloadFoldersAsZip(folders, namePrefix) {
+    const unique = Array.from(new Set((folders || []).filter(Boolean)));
+    if (unique.length === 0) {
+        showNotification('No log folders to download.', 'orange');
+        return false;
+    }
+
+    showNotification(`Compressing ${unique.length} log folder(s)...`, 'blue');
+    const res = await apiFetch('/api/logs/zip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            folders: unique,
+            outputName: `${namePrefix || 'logs'}_${new Date().toISOString().split('T')[0]}.zip`
+        })
+    });
+
+    if (!res || !res.success || !res.downloadUrl) {
+        showNotification((res && res.error) || 'Failed to compress log folders.', 'red');
+        return false;
+    }
+
+    const size = res.sizeBytes ? ` (${(res.sizeBytes / 1048576).toFixed(1)} MB)` : '';
+    showNotification(`Archive ready${size}. Downloading...`, 'green');
+    window.open(res.downloadUrl, '_blank');
+    return true;
+}
+
+// Download every visible result's logs in one archive.
+document.getElementById('analytics-zip-btn').addEventListener('click', () => {
+    downloadFoldersAsZip(state.analyticsVisible.map(item => item.logFolder), 'analytics_logs');
+});
+
 // Export a styled .xlsx report showing each test case's result per vendor,
 // built from the currently visible scanned data (respects the hide toggles).
 document.getElementById('export-results-btn').addEventListener('click', () => {
@@ -2523,6 +2561,8 @@ function buildVendorMatrix() {
     renderVendorMatrix(vendors, visibleRows);
 
     document.getElementById('compare-export-btn').disabled = visibleRows.length === 0;
+    document.getElementById('compare-zip-btn').disabled =
+        !visibleRows.some(r => Object.values(r.cells).some(c => c && c.folder));
     document.getElementById('compare-summary-badge').innerText =
         `${vendors.length} vendors · ${visibleRows.length} cases`;
 }
@@ -2588,6 +2628,18 @@ function exportCompareMatrix() {
 
 document.getElementById('compare-scan-btn').addEventListener('click', scanCompareData);
 document.getElementById('compare-export-btn').addEventListener('click', exportCompareMatrix);
+
+// One archive covering every run behind the current matrix (each visible row's
+// per-vendor log folder).
+document.getElementById('compare-zip-btn').addEventListener('click', () => {
+    const folders = [];
+    (state.compareRows || []).forEach(row => {
+        Object.values(row.cells || {}).forEach(cell => {
+            if (cell && cell.folder) folders.push(cell.folder);
+        });
+    });
+    downloadFoldersAsZip(folders, 'vendor_compare_logs');
+});
 document.getElementById('compare-inconsistent-only').addEventListener('change', () => {
     if (state.compareResults) buildVendorMatrix();
 });
@@ -3404,32 +3456,12 @@ document.getElementById('fs-confirm-btn').addEventListener('click', () => {
 
 // Bulk Actions for Log Folders (Zip / Delete)
 document.getElementById('bulk-zip-folders').addEventListener('click', async () => {
-    const folders = getSelectedFolders();
-    if (folders.length === 0) return;
-    
-    showNotification(`Compressing ${folders.length} folders...`, 'blue');
-    
-    const res = await apiFetch('/api/logs/zip', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            folders: folders,
-            outputName: `logs_export_${new Date().toISOString().split('T')[0]}.zip`
-        })
-    });
-    
-    if (res && res.success && res.downloadUrl) {
-        showNotification('Logs compressed successfully! Downloading...', 'green');
-        
-        // Trigger browser download by opening the download link
-        window.open(res.downloadUrl, '_blank');
-        
-        // Clear checkboxes
-        document.querySelectorAll('#log-folders-list .folder-select-checkbox').forEach(cb => cb.checked = false);
-        updateFolderBulkActionsVisibility();
-    } else {
-        showNotification(res.error || 'Failed to compress log folders.', 'red');
-    }
+    const ok = await downloadFoldersAsZip(getSelectedFolders(), 'logs_export');
+    if (!ok) return;
+
+    // Clear checkboxes
+    document.querySelectorAll('#log-folders-list .folder-select-checkbox').forEach(cb => cb.checked = false);
+    updateFolderBulkActionsVisibility();
 });
 
 document.getElementById('bulk-delete-folders').addEventListener('click', async () => {

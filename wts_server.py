@@ -2081,8 +2081,10 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                                         arcname = os.path.relpath(file_path, log_dir)
                                         zipf.write(file_path, arcname)
                         response_data = {
-                            "success": True, 
+                            "success": True,
                             "downloadUrl": f"/web-download/{output_name}",
+                            # Reported so the UI can say how big the archive is.
+                            "sizeBytes": os.path.getsize(suggested_path),
                             "message": f"Saved archive to local workspace: {suggested_path}"
                         }
                     except Exception as e:
