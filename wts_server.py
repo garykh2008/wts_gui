@@ -1177,6 +1177,13 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(404, "File Not Found")
 
+    def is_remote_client(self):
+        """True when the request did not come straight from this host's loopback."""
+        client = self.client_address[0] if self.client_address else ""
+        if client not in ("127.0.0.1", "::1"):
+            return True
+        return bool(self.headers.get("X-Forwarded-For"))
+
     def do_POST(self):
         global LAST_HEARTBEAT
         LAST_HEARTBEAT = time.time()
@@ -2096,7 +2103,14 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/logs/open-external":
                 folder = body.get("folder", "")
                 file_name = body.get("file", "")
-                if folder and file_name:
+                if self.is_remote_client():
+                    # Wireshark can only be launched on the host that runs this
+                    # server; a remote browser has to download the capture.
+                    response_data = {
+                        "error": "Wireshark cannot be launched from a remote session - download the capture instead",
+                        "remote": True,
+                    }
+                elif folder and file_name:
                     log_dir = get_active_wts_paths()["log_dir"]
                     p = safe_path_within(log_dir, folder, file_name)
                     if p and os.path.exists(p):

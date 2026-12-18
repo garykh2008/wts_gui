@@ -2351,8 +2351,28 @@ function applyLogMaximizeState() {
     }
 }
 
+// Wireshark is launched on the server host, so it only makes sense when the
+// browser runs on that same machine. Remote sessions get a download prompt.
+function isLocalSession() {
+    const h = location.hostname;
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
+// Captures can be large, so ask before starting the download.
+function promptRemoteCapture(folder, fileName) {
+    const ok = confirm(
+        `Wireshark cannot be launched from a remote session.\n\n` +
+        `Download "${fileName}" and open it with Wireshark on this computer?\n` +
+        `Captures can be large - the download may take a while.`
+    );
+    if (ok) {
+        window.open(`/api/logs/view?folder=${encodeURIComponent(folder)}&file=${encodeURIComponent(fileName)}`);
+    }
+}
+
 // Launch a pcap in Wireshark via the backend; fall back to a browser download.
 async function openCaptureFile(folder, fileName) {
+    if (!isLocalSession()) { promptRemoteCapture(folder, fileName); return; }
     showNotification(`Launching Wireshark for ${fileName}...`, 'blue');
     const res = await apiFetch('/api/logs/open-external', {
         method: 'POST',
@@ -2360,6 +2380,7 @@ async function openCaptureFile(folder, fileName) {
         body: JSON.stringify({ folder: folder, file: fileName })
     });
     if (res && res.error) {
+        if (res.remote) { promptRemoteCapture(folder, fileName); return; }
         // Local launch failed (e.g. no Wireshark) -> download the capture instead.
         window.open(`/api/logs/view?folder=${encodeURIComponent(folder)}&file=${encodeURIComponent(fileName)}`);
     }
@@ -2858,6 +2879,7 @@ async function openLogFileDetails(fileName) {
     const isPcap = fileName.toLowerCase().includes('pcap');
     
     if (isPcap) {
+        if (!isLocalSession()) { promptRemoteCapture(state.activeLogFolder, fileName); return; }
         // For pcap files, trigger Wireshark locally via backend call
         showNotification(`Launching Wireshark for ${fileName}...`, 'blue');
         const res = await apiFetch('/api/logs/open-external', {
@@ -2869,6 +2891,7 @@ async function openLogFileDetails(fileName) {
             })
         });
         if (res && res.error) {
+            if (res.remote) { promptRemoteCapture(state.activeLogFolder, fileName); return; }
             // If local launch fails, fallback to download
             window.open(`/api/logs/view?folder=${encodeURIComponent(state.activeLogFolder)}&file=${encodeURIComponent(fileName)}`);
         }
