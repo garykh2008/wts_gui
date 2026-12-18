@@ -105,6 +105,15 @@ python3 wts_gui.py --port 8100 install   # 指定埠（預設 8000）
 #   wts_gui.exe install
 ```
 
+預設只聽 `127.0.0.1`。要讓外面連進來可加 `--host 0.0.0.0`（或某張網卡的 IP）：
+
+```bash
+python3 wts_gui.py --host 0.0.0.0 install
+```
+
+> ⚠️ WTS GUI **沒有認證**，任何連得到 port 的人都能改設定、跑測試、看 log。
+> 開放前請用防火牆限制來源 IP，或改用 SSH 隧道（`ssh -L 8000:127.0.0.1:8000 <host>`）不要開放。
+
 - **Linux**：systemd 單元 `wts-gui.service`（`User=` 安裝者、`Restart=always`）
 - **Windows**：`sc` 註冊的服務 `WtsGui`（LocalSystem、開機自啟、失敗自動重啟），
   需用**打包後的 exe** 且以系統管理員執行；服務 log 寫在同目錄 `wts_gui.log`

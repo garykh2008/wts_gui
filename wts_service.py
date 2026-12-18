@@ -29,8 +29,9 @@ UNIT_NAME = "wts-gui"
 UNIT_FILE = Path("/etc/systemd/system/%s.service" % UNIT_NAME)
 
 DEFAULT_PORT = 8000
+DEFAULT_HOST = "127.0.0.1"
 LOG_FILE = "wts_gui.log"
-_SERVICE_STATE = {"port": DEFAULT_PORT}
+_SERVICE_STATE = {"port": DEFAULT_PORT, "host": DEFAULT_HOST}
 
 
 def program_argv():
@@ -45,23 +46,24 @@ def _run(cmd):
     return subprocess.call(cmd)
 
 
-def cmd_run(port):
+def cmd_run(port, host=DEFAULT_HOST):
     from wts_server import run_server
-    run_server(port)
+    run_server(port, host=host)
     return 0
 
 
-def cmd_service(port):
+def cmd_service(port, host=DEFAULT_HOST):
     """Server for service mode: no browser launch, no heartbeat auto-shutdown."""
     _SERVICE_STATE["port"] = port
+    _SERVICE_STATE["host"] = host
     from wts_server import run_server
-    run_server(port, service_mode=True)
+    run_server(port, service_mode=True, host=host)
     return 0
 
 
 # --- Linux (systemd) -------------------------------------------------------
 
-def _linux_unit_text(port):
+def _linux_unit_text(port, host=DEFAULT_HOST):
     user = os.environ.get("SUDO_USER") or getpass.getuser()
     try:
         import pwd
@@ -70,7 +72,7 @@ def _linux_unit_text(port):
         home = os.path.expanduser("~")
 
     exec_start = " ".join(shlex.quote(c)
-                          for c in program_argv() + ["service", "--port", str(port)])
+                          for c in program_argv() + ["service", "--port", str(port), "--host", host])
     return """[Unit]
 Description=WTS GUI
 After=network-online.target
@@ -90,14 +92,14 @@ WantedBy=multi-user.target
 """.format(user=user, home=home, workdir=str(HERE), exec_start=exec_start)
 
 
-def linux_install(port):
+def linux_install(port, host=DEFAULT_HOST):
     if os.geteuid() != 0:
         print("run with sudo: sudo %s install" % " ".join(program_argv()))
         return 1
-    UNIT_FILE.write_text(_linux_unit_text(port), encoding="utf-8")
+    UNIT_FILE.write_text(_linux_unit_text(port, host), encoding="utf-8")
     _run(["systemctl", "daemon-reload"])
     _run(["systemctl", "enable", "--now", UNIT_NAME])
-    print("installed %s and started (port %d)" % (UNIT_FILE, port))
+    print("installed %s and started (%s:%d)" % (UNIT_FILE, host, port))
     return 0
 
 
@@ -133,13 +135,13 @@ def _write_bat(lines):
     return path
 
 
-def win_install(port):
+def win_install(port, host=DEFAULT_HOST):
     if not FROZEN:
         print("install expects the packaged exe - run build_windows.bat, then:")
         print("  wts_gui.exe install")
         return 1
 
-    bin_path = '\\"%s\\" service --port %d' % (sys.executable, port)
+    bin_path = '\\"%s\\" service --port %d --host %s' % (sys.executable, port, host)
 
     lines = [
         "@echo off",
@@ -188,9 +190,10 @@ def win_ctl(action):
     return 1
 
 
-def cmd_service_win(port):
+def cmd_service_win(port, host=DEFAULT_HOST):
     """Entry point when launched by the Windows service manager."""
     _SERVICE_STATE["port"] = port
+    _SERVICE_STATE["host"] = host
 
     import servicemanager
     import win32event
@@ -225,8 +228,8 @@ def cmd_service_win(port):
                 log = open(str(HERE / LOG_FILE), "a", buffering=1, encoding="utf-8")
                 sys.stdout = log
                 sys.stderr = log
-                print("WTS GUI service starting on port %d" % _SERVICE_STATE["port"])
-                cmd_service(_SERVICE_STATE["port"])
+                print("WTS GUI service starting on %s:%d" % (_SERVICE_STATE["host"], _SERVICE_STATE["port"]))
+                cmd_service(_SERVICE_STATE["port"], _SERVICE_STATE["host"])
             except Exception as exc:
                 try:
                     servicemanager.LogErrorMsg(str(exc))
@@ -256,16 +259,19 @@ def dispatch(argv=None):
                     choices=["run", "install", "uninstall", "start", "stop", "restart", "status", "service"])
     ap.add_argument("port_pos", nargs="?", type=int, default=None)
     ap.add_argument("--port", dest="port_opt", type=int, default=None)
+    ap.add_argument("--host", default=None,
+                    help="bind address (default 127.0.0.1; 0.0.0.0 to allow remote access - no auth!)")
     args = ap.parse_args(argv)
 
     port = args.port_opt or args.port_pos or DEFAULT_PORT
+    host = args.host or DEFAULT_HOST
 
     if args.command == "run":
-        return cmd_run(port)
+        return cmd_run(port, host)
     if args.command == "service":
-        return cmd_service_win(port) if os.name == "nt" else cmd_service(port)
+        return cmd_service_win(port, host) if os.name == "nt" else cmd_service(port, host)
     if args.command == "install":
-        return win_install(port) if os.name == "nt" else linux_install(port)
+        return win_install(port, host) if os.name == "nt" else linux_install(port, host)
     if args.command == "uninstall":
         return win_uninstall() if os.name == "nt" else linux_uninstall()
     if args.command == "status":

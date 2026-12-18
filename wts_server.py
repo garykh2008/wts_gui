@@ -2323,7 +2323,7 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(response_data).encode('utf-8'))
 
 # Custom server to handle random open port
-def run_server(port=8000, service_mode=False):
+def run_server(port=8000, service_mode=False, host="127.0.0.1"):
     global LAST_HEARTBEAT
 
     # Configure logging. Default level INFO hides the verbose per-request DEBUG
@@ -2337,14 +2337,14 @@ def run_server(port=8000, service_mode=False):
 
     init_paths()
     
-    server_address = ('127.0.0.1', port)
-    
+    server_address = (host, port)
+
     # Simple retry mechanism if port is busy
     max_retries = 20
     httpd = None
     for p in range(port, port + max_retries):
         try:
-            server_address = ('127.0.0.1', p)
+            server_address = (host, p)
             httpd = ThreadingHTTPServer(server_address, WtsHTTPRequestHandler)
             port = p
             break
@@ -2387,7 +2387,8 @@ def run_server(port=8000, service_mode=False):
     if not service_mode:
         # Open default browser
         try:
-            webbrowser.open(f"http://127.0.0.1:{port}/")
+            browse_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+            webbrowser.open(f"http://{browse_host}:{port}/")
         except Exception as e:
             logger.warning(f"Error launching browser: {e}")
             sys.stdout.flush()

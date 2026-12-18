@@ -107,6 +107,16 @@ python3 wts_gui.py --port 8100 install   # custom port (default 8000)
 #   wts_gui.exe install
 ```
 
+It binds `127.0.0.1` by default. To accept connections from other machines:
+
+```bash
+python3 wts_gui.py --host 0.0.0.0 install
+```
+
+> ⚠️ WTS GUI has **no authentication** - anyone who can reach the port can edit
+> configs, run tests and read logs. Restrict the source IP with a firewall, or
+> prefer an SSH tunnel (`ssh -L 8000:127.0.0.1:8000 <host>`) instead.
+
 - **Linux**: systemd unit `wts-gui.service` (runs as the installing user, `Restart=always`)
 - **Windows**: service `WtsGui` registered with `sc` (LocalSystem, auto start, restart on failure);
   requires the packaged exe and an elevated shell; logs go to `wts_gui.log` next to the exe
