@@ -172,6 +172,11 @@ a {
     box-shadow: 0 0 15px var(--accent-glow);
 }
 
+.logo-icon svg {
+    width: 26px;
+    height: 26px;
+}
+
 .logo-text {
     font-weight: 700;
     font-size: 1.15rem;
