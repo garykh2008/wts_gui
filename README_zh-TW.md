@@ -89,6 +89,27 @@ WTS GUI 是一個專為 **無線測試系統 (WTS)** 工具設計的圖形使用
 
 ---
 
+## 開機服務 (Boot service)
+
+除了前景啟動（會自己開瀏覽器、關掉分頁 60 秒後自動結束）之外，也可以安裝成開機服務：
+
+```bash
+wts_gui.py                      # 前景（原本行為，開瀏覽器）
+wts_gui.py install              # 註冊開機服務 + 立刻啟動（Linux 需 sudo）
+wts_gui.py status
+wts_gui.py start|stop|restart
+wts_gui.py uninstall
+wts_gui.py --port 8100 install  # 指定埠（預設 8000）
+```
+
+- **Linux**：systemd 單元 `wts-gui.service`（`User=` 安裝者、`Restart=always`）
+- **Windows**：`sc` 註冊的服務 `WtsGui`（LocalSystem、開機自啟、失敗自動重啟），
+  需用**打包後的 exe** 且以系統管理員執行；服務 log 寫在同目錄 `wts_gui.log`
+
+服務模式不會開瀏覽器、也不會有「60 秒沒 heartbeat 就關閉」的自動結束。
+
+---
+
 ## 常見問題 (FAQ)
 
 *   **Q: 為什麼修改 AllInitConfig 後，「**Test Execution**」列表會減少？**

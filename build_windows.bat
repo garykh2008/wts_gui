@@ -11,6 +11,13 @@ if %errorlevel% neq 0 (
     pip install pyinstaller
 )
 
+:: pywin32 is needed for the Windows service integration
+python -c "import win32serviceutil" >nul 2>nul
+if %errorlevel% neq 0 (
+    echo pywin32 not found. Installing...
+    pip install pywin32
+)
+
 :: Clean previous build
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
@@ -19,7 +26,12 @@ if exist dist rmdir /s /q dist
 :: --onefile: Bundle everything into a single executable
 :: --windowed: No console window
 :: --add-data: Include README.md (Windows separator is ';')
-pyinstaller --name wts_gui --onefile --windowed --add-data "README.md;." --add-data "web;web" wts_gui.py
+pyinstaller --name wts_gui --onefile --windowed ^
+  --add-data "README.md;." --add-data "web;web" ^
+  --hidden-import=servicemanager --hidden-import=win32timezone ^
+  --hidden-import=win32serviceutil --hidden-import=win32service ^
+  --hidden-import=win32event ^
+  wts_gui.py
 
 if %errorlevel% equ 0 (
     echo.

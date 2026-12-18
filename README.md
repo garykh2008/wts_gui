@@ -90,6 +90,28 @@ This tool supports cross-platform execution, including **Windows (Native / WSL)*
 
 ---
 
+## Boot service
+
+Besides the foreground mode (opens a browser and shuts down 60s after the
+tab stops heartbeating), WTS GUI can be installed as a boot service:
+
+```bash
+wts_gui.py                      # foreground (original behaviour, opens a browser)
+wts_gui.py install              # register the boot service and start it (sudo on Linux)
+wts_gui.py status
+wts_gui.py start|stop|restart
+wts_gui.py uninstall
+wts_gui.py --port 8100 install  # custom port (default 8000)
+```
+
+- **Linux**: systemd unit `wts-gui.service` (runs as the installing user, `Restart=always`)
+- **Windows**: service `WtsGui` registered with `sc` (LocalSystem, auto start, restart on failure);
+  requires the packaged exe and an elevated shell; logs go to `wts_gui.log` next to the exe
+
+Service mode neither opens a browser nor runs the heartbeat auto-shutdown.
+
+---
+
 ## FAQ (Frequently Asked Questions)
 
 *   **Q: Why does the Test Execution list reduce after modifying AllInitConfig?**

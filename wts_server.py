@@ -78,6 +78,7 @@ import time
 import webbrowser
 
 LAST_HEARTBEAT = time.time()
+HTTPD = None
 
 def init_paths():
     global DATA_DIR, RESOURCE_DIR, LOG_DIR_PATH, TMS_CLIENT_CONF_PATH, NOT_SUPPORT_DEFAULT_PATH
@@ -2322,7 +2323,7 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(response_data).encode('utf-8'))
 
 # Custom server to handle random open port
-def run_server(port=8000):
+def run_server(port=8000, service_mode=False):
     global LAST_HEARTBEAT
 
     # Configure logging. Default level INFO hides the verbose per-request DEBUG
@@ -2356,39 +2357,47 @@ def run_server(port=8000):
         
     print(f"WTS_SERVER_PORT={port}")
     sys.stdout.flush()
-    
+
+    global HTTPD
+    HTTPD = httpd
+
     # Reset heartbeat tracker and launch auto-shutdown thread
     LAST_HEARTBEAT = time.time()
-    
-    def monitor_heartbeat():
-        # Wait 15 seconds before checking to allow browser to launch and load page
-        time.sleep(15.0)
-        while True:
-            # If no heartbeat has been received for over 60 seconds, shut down
-            # the server -- unless a test run is in progress, so closing the tab
-            # (or a transient disconnect) never kills a running test.
-            if time.time() - LAST_HEARTBEAT > 60.0 and not IS_RUNNING:
-                logger.warning("No browser heartbeat received. Shutting down server automatically...")
-                sys.stdout.flush()
-                os._exit(0)
-            time.sleep(5.0)
-            
-    t = threading.Thread(target=monitor_heartbeat)
-    t.daemon = True
-    t.start()
-    
-    # Open default browser
-    try:
-        webbrowser.open(f"http://127.0.0.1:{port}/")
-    except Exception as e:
-        logger.warning(f"Error launching browser: {e}")
-        sys.stdout.flush()
-        
+
+    # In service mode there is no browser tab to heartbeat, so neither the
+    # auto-shutdown monitor nor the browser launch applies.
+    if not service_mode:
+        def monitor_heartbeat():
+            # Wait 15 seconds before checking to allow browser to launch and load page
+            time.sleep(15.0)
+            while True:
+                # If no heartbeat has been received for over 60 seconds, shut down
+                # the server -- unless a test run is in progress, so closing the tab
+                # (or a transient disconnect) never kills a running test.
+                if time.time() - LAST_HEARTBEAT > 60.0 and not IS_RUNNING:
+                    logger.warning("No browser heartbeat received. Shutting down server automatically...")
+                    sys.stdout.flush()
+                    os._exit(0)
+                time.sleep(5.0)
+
+        t = threading.Thread(target=monitor_heartbeat)
+        t.daemon = True
+        t.start()
+
+    if not service_mode:
+        # Open default browser
+        try:
+            webbrowser.open(f"http://127.0.0.1:{port}/")
+        except Exception as e:
+            logger.warning(f"Error launching browser: {e}")
+            sys.stdout.flush()
+
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        HTTPD = None
         httpd.server_close()
 
 if __name__ == "__main__":
