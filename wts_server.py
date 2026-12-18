@@ -1243,11 +1243,12 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
             self.send_error(404, f"File Not Found: {path}")
 
     # --- API GET Router ---
-    def handle_api_get(self, path, query):
+    def _start_response(self, content_type='application/json'):
         self.send_response(200)
-        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Type', content_type)
         self._send_cors_headers()
-        
+
+    def handle_api_get(self, path, query):
         response_data = None
         
         try:
@@ -1272,7 +1273,8 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                             content = f.read()
                             break
                     except Exception: pass
-                
+
+                self._start_response()
                 self.end_headers()
                 self.wfile.write(content.encode('utf-8'))
                 return
@@ -1574,17 +1576,16 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                         lower_name = file_name.lower()
                         if lower_name.endswith(".log") or lower_name.endswith(".md") or lower_name.endswith(".conf") or lower_name.endswith(".txt"):
                             # Read text file
+                            self._start_response()
                             self.end_headers()
                             with open(p, 'r', encoding='utf-8', errors='ignore') as f:
                                 self.wfile.write(f.read().encode('utf-8'))
                             return
                         else:
                             # It's binary (pcap). Download it.
-                            self.send_response(200)
-                            self.send_header('Content-Type', 'application/octet-stream')
+                            self._start_response('application/octet-stream')
                             self.send_header('Content-Disposition', f'attachment; filename="{os.path.basename(file_name)}"')
                             self.send_header('Content-Length', str(os.path.getsize(p)))
-                            self._send_cors_headers()
                             self.end_headers()
                             # Stream in chunks; pcap captures can be large.
                             with open(p, 'rb') as f:
@@ -1785,16 +1786,13 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                 
         except Exception as e:
             response_data = {"error": f"Internal Server Error: {str(e)}"}
-            
+
+        self._start_response()
         self.end_headers()
         self.wfile.write(json.dumps(response_data).encode('utf-8'))
 
     # --- API POST Router ---
     def handle_api_post(self, path, post_data):
-        self.send_response(200)
-        self.send_header('Content-Type', 'application/json')
-        self._send_cors_headers()
-        
         response_data = None
         
         try:
@@ -2332,7 +2330,8 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                 
         except Exception as e:
             response_data = {"error": f"Internal Server Error: {str(e)}"}
-            
+
+        self._start_response()
         self.end_headers()
         self.wfile.write(json.dumps(response_data).encode('utf-8'))
 
