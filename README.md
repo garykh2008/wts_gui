@@ -96,12 +96,15 @@ Besides the foreground mode (opens a browser and shuts down 60s after the
 tab stops heartbeating), WTS GUI can be installed as a boot service:
 
 ```bash
-wts_gui.py                      # foreground (original behaviour, opens a browser)
-wts_gui.py install              # register the boot service and start it (sudo on Linux)
-wts_gui.py status
-wts_gui.py start|stop|restart
-wts_gui.py uninstall
-wts_gui.py --port 8100 install  # custom port (default 8000)
+python3 wts_gui.py                       # foreground (original behaviour, opens a browser)
+sudo python3 wts_gui.py install          # register the boot service and start it
+python3 wts_gui.py status
+python3 wts_gui.py start|stop|restart
+python3 wts_gui.py uninstall
+python3 wts_gui.py --port 8100 install   # custom port (default 8000)
+
+# the packaged executable works the same way, just swap the prefix:
+#   wts_gui.exe install
 ```
 
 - **Linux**: systemd unit `wts-gui.service` (runs as the installing user, `Restart=always`)

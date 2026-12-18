@@ -2,6 +2,8 @@
 set "SCRIPT_DIR=%~dp0"
 set "RELEASE_DIR=%SCRIPT_DIR%release\windows"
 
+cd /d "%~dp0"
+
 echo Building WTS GUI for Windows...
 
 :: Check if PyInstaller is installed

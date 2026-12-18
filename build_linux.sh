@@ -4,6 +4,8 @@
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
 RELEASE_DIR="$SCRIPT_DIR/release/linux"
 
+cd "$SCRIPT_DIR"
+
 echo "Building WTS GUI for Linux (PySide6 Edition)..."
 
 # NOTE: Both the venv and all PyInstaller build/dist output must live on the
