@@ -594,6 +594,139 @@ def safe_path_within(base_dir, *parts):
         return candidate
     return None
 
+# --- Launching GUI programs from the server ---
+
+def _has_desktop():
+    """True when a GUI started by this process would appear on a screen."""
+    if os.name == 'nt':
+        import ctypes
+        sid = ctypes.c_ulong()
+        if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
+            return False
+        # Session 0 is the service session: its windows are never shown.
+        return sid.value != 0
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def _windows_launch_in_active_session(argv):
+    """Start a GUI program on the logged-in user's desktop.
+
+    A Windows service runs in session 0, where spawned windows stay invisible.
+    Running as LocalSystem we can borrow the active console user's token and
+    start the process in their session instead. Raises OSError on failure.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+    userenv = ctypes.WinDLL("userenv", use_last_error=True)
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD),
+            ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD),
+            ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD),
+            ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
+        ]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE),
+            ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD),
+            ("dwThreadId", wintypes.DWORD),
+        ]
+
+    kernel32.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    wtsapi32.WTSQueryUserToken.argtypes = [wintypes.ULONG, ctypes.POINTER(wintypes.HANDLE)]
+    wtsapi32.WTSQueryUserToken.restype = wintypes.BOOL
+    advapi32.DuplicateTokenEx.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_int, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.DuplicateTokenEx.restype = wintypes.BOOL
+    userenv.CreateEnvironmentBlock.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.BOOL]
+    userenv.CreateEnvironmentBlock.restype = wintypes.BOOL
+    userenv.DestroyEnvironmentBlock.argtypes = [ctypes.c_void_p]
+    userenv.DestroyEnvironmentBlock.restype = wintypes.BOOL
+    advapi32.CreateProcessAsUserW.argtypes = [
+        wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR,
+        ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.LPCWSTR,
+        ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION)]
+    advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
+
+    session_id = kernel32.WTSGetActiveConsoleSessionId()
+    token = wintypes.HANDLE()
+    if not wtsapi32.WTSQueryUserToken(session_id, ctypes.byref(token)):
+        raise OSError(ctypes.get_last_error(), "no logged-on user to launch the window in")
+
+    dup_token = wintypes.HANDLE()
+    env_block = ctypes.c_void_p()
+    try:
+        if not advapi32.DuplicateTokenEx(token, 0xF01FF, None, 2, 1, ctypes.byref(dup_token)):
+            raise OSError(ctypes.get_last_error(), "DuplicateTokenEx failed")
+        if not userenv.CreateEnvironmentBlock(ctypes.byref(env_block), dup_token, False):
+            raise OSError(ctypes.get_last_error(), "CreateEnvironmentBlock failed")
+
+        si = STARTUPINFOW()
+        si.cb = ctypes.sizeof(STARTUPINFOW)
+        si.lpDesktop = "winsta0\\default"
+        pi = PROCESS_INFORMATION()
+        cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+        ok = advapi32.CreateProcessAsUserW(
+            dup_token, None, cmdline, None, None, False,
+            0x00000400,  # CREATE_UNICODE_ENVIRONMENT
+            env_block, None, ctypes.byref(si), ctypes.byref(pi))
+        if not ok:
+            raise OSError(ctypes.get_last_error(), "CreateProcessAsUser failed")
+        kernel32.CloseHandle(pi.hThread)
+        kernel32.CloseHandle(pi.hProcess)
+    finally:
+        if env_block.value:
+            userenv.DestroyEnvironmentBlock(env_block)
+        if dup_token.value:
+            kernel32.CloseHandle(dup_token)
+        kernel32.CloseHandle(token)
+
+
+def launch_gui_app(argv, env=None, fallback=None):
+    """Open a document/GUI app so it is visible to the user browsing the UI.
+
+    On an interactive desktop this is a plain Popen (or *fallback* for a file
+    with no explicit program). From a session-0 service the process is handed
+    to the logged-in user's session instead. Raises OSError if no desktop can
+    show it.
+    """
+    if _has_desktop():
+        if argv:
+            subprocess.Popen(argv, env=env)
+        else:
+            fallback()
+        return
+    if os.name == 'nt' and argv:
+        _windows_launch_in_active_session(argv)
+        return
+    raise OSError("no graphical desktop available")
+
 # --- Subprocess execution background thread ---
 
 def to_wsl_path(win_path):
@@ -2128,40 +2261,47 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                                     r"C:\Program Files\Wireshark\Wireshark.exe",
                                     r"C:\Program Files (x86)\Wireshark\Wireshark.exe"
                                 ]
-                                ws_exe = None
-                                for wp in ws_paths:
-                                    if os.path.exists(wp):
-                                        ws_exe = wp
-                                        break
-                                if ws_exe:
-                                    subprocess.Popen([ws_exe, p], env=env)
-                                    response_data = {"success": True, "message": "Opened in Wireshark"}
-                                else:
-                                    try:
-                                        os.startfile(p)
-                                        response_data = {"success": True, "message": "Opened with system default"}
-                                    except Exception as e:
-                                        response_data = {"error": f"Wireshark not found and system failed to open: {e}"}
+                                ws_exe = next((wp for wp in ws_paths if os.path.exists(wp)), None)
+                                try:
+                                    launch_gui_app([ws_exe, p] if ws_exe else None, env=env,
+                                                   fallback=lambda: os.startfile(p))
+                                    response_data = {
+                                        "success": True,
+                                        "message": "Opened in Wireshark" if ws_exe else "Opened with system default",
+                                    }
+                                except Exception as e:
+                                    logger.error(f"Failed to open capture {p}: {e}")
+                                    response_data = {"error": f"Failed to open the capture: {e}"}
                             else:
                                 if shutil.which("wireshark"):
-                                    subprocess.Popen(["wireshark", p], env=env)
-                                    response_data = {"success": True}
+                                    cmd = ["wireshark", p]
                                 elif shutil.which("xdg-open"):
-                                    subprocess.Popen(["xdg-open", p], env=env)
-                                    response_data = {"success": True}
+                                    cmd = ["xdg-open", p]
                                 else:
+                                    cmd = None
+                                if cmd is None:
                                     response_data = {"error": "Wireshark or xdg-open not found on this system"}
+                                else:
+                                    try:
+                                        launch_gui_app(cmd, env=env)
+                                        response_data = {"success": True}
+                                    except Exception as e:
+                                        logger.error(f"Failed to open capture {p}: {e}")
+                                        response_data = {"error": f"Failed to open the capture: {e}"}
                         else:
                             # Log files
                             if os.name == 'nt':
                                 try:
-                                    os.startfile(p)
+                                    launch_gui_app(None, env=env, fallback=lambda: os.startfile(p))
                                     response_data = {"success": True}
                                 except Exception as e:
                                     response_data = {"error": str(e)}
                             elif LINUX_EDITOR_COMMAND:
-                                subprocess.Popen(LINUX_EDITOR_COMMAND + [p], env=env)
-                                response_data = {"success": True}
+                                try:
+                                    launch_gui_app(LINUX_EDITOR_COMMAND + [p], env=env)
+                                    response_data = {"success": True}
+                                except Exception as e:
+                                    response_data = {"error": str(e)}
                             else:
                                 response_data = {"error": "No text editor available. Preview log file in the browser instead."}
                     else:
