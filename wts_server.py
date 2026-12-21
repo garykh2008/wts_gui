@@ -605,12 +605,53 @@ def _windows_session_id():
 
 
 def _has_desktop():
-    """True when a GUI started by this process would appear on a screen."""
+    """True when a GUI started by this process can appear on a screen."""
     if os.name == 'nt':
         # Session 0 is the service session: its windows are never shown.
         sid = _windows_session_id()
         return sid is not None and sid != 0
-    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+                or _linux_session_env())
+
+
+def _linux_session_env():
+    """Display variables from a logged-in desktop session of this user.
+
+    Started at boot (systemd service) the server has no DISPLAY; borrow the
+    values from a process that the same user runs inside the desktop session.
+    """
+    keys = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE")
+    uid = os.getuid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return {}
+    best = None
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        pid_dir = "/proc/" + entry
+        try:
+            if os.stat(pid_dir).st_uid != uid:
+                continue
+            with open(pid_dir + "/environ", "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        env = {}
+        for item in raw.split(b"\0"):
+            name, sep, value = item.partition(b"=")
+            if sep:
+                env[name.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+        if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+            continue
+        # Prefer a full desktop session (wayland/dbus/session type set) over a
+        # stray process that merely inherited DISPLAY.
+        score = sum(1 for k in keys[1:] if env.get(k))
+        if best is None or score > best[0]:
+            best = (score, {k: env[k] for k in keys if k in env})
+    return best[1] if best else {}
 
 
 def _windows_find_wireshark():
@@ -767,22 +808,32 @@ def launch_gui_app(argv, env=None, fallback=None):
     """Open a document/GUI app so it is visible to the user browsing the UI.
 
     On an interactive desktop this is a plain Popen (or *fallback* for a file
-    with no explicit program). From a session-0 service the process is handed
-    to the logged-in user's session instead. Raises OSError if no desktop can
-    show it.
+    with no explicit program). A Windows service hands the process to the
+    logged-in user's session; on Linux started at boot the desktop session's
+    display variables are borrowed. Raises OSError if no desktop can show it.
     """
-    if _has_desktop():
-        if argv:
-            subprocess.Popen(argv, env=env)
-        else:
-            fallback()
-        return
-    if os.name == 'nt' and argv:
-        _windows_launch_in_active_session(argv)
-        return
     if os.name == 'nt':
-        raise OSError(f"no graphical desktop available (server is in Windows session {_windows_session_id()})")
-    raise OSError("no graphical desktop available (DISPLAY is not set)")
+        if _has_desktop():
+            if argv:
+                subprocess.Popen(argv, env=env)
+            else:
+                fallback()
+        elif argv:
+            _windows_launch_in_active_session(argv)
+        else:
+            raise OSError(f"no graphical desktop available (server is in Windows session {_windows_session_id()})")
+        return
+
+    env = dict(os.environ if env is None else env)
+    if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+        session_env = _linux_session_env()
+        if not session_env:
+            raise OSError("no graphical desktop available (DISPLAY is not set and no logged-in desktop session was found)")
+        env.update(session_env)
+    if argv:
+        subprocess.Popen(argv, env=env)
+    else:
+        fallback()
 
 # --- Subprocess execution background thread ---
 
