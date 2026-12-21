@@ -596,16 +596,71 @@ def safe_path_within(base_dir, *parts):
 
 # --- Launching GUI programs from the server ---
 
+def _windows_session_id():
+    import ctypes
+    sid = ctypes.c_ulong()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
+        return None
+    return sid.value
+
+
 def _has_desktop():
     """True when a GUI started by this process would appear on a screen."""
     if os.name == 'nt':
-        import ctypes
-        sid = ctypes.c_ulong()
-        if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
-            return False
         # Session 0 is the service session: its windows are never shown.
-        return sid.value != 0
+        sid = _windows_session_id()
+        return sid is not None and sid != 0
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def _windows_find_wireshark():
+    """Locate Wireshark.exe: PATH, standard install dirs, registry, file association."""
+    found = shutil.which("wireshark")
+    if found:
+        return found
+    local = os.environ.get("LOCALAPPDATA")
+    candidates = [os.path.join(d, "Wireshark", "Wireshark.exe")
+                  for d in (os.environ.get("ProgramFiles"),
+                            os.environ.get("ProgramFiles(x86)"),
+                            os.environ.get("ProgramW6432")) if d]
+    if local:
+        candidates.append(os.path.join(local, "Programs", "Wireshark", "Wireshark.exe"))
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+
+    try:
+        import winreg
+    except ImportError:
+        return None
+    for subkey, value in (
+            (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Wireshark.exe", ""),
+            (r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\Wireshark.exe", ""),
+            (r"SOFTWARE\Wireshark", "InstallDir")):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey) as k:
+                data, _ = winreg.QueryValueEx(k, value)
+        except OSError:
+            continue
+        path = str(data).strip('"')
+        if not path.lower().endswith(".exe"):
+            path = os.path.join(path, "Wireshark.exe")
+        if os.path.exists(path):
+            return path
+    # Last resort: whatever program Windows opens capture files with.
+    for ext in (".pcapng", ".pcap"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, ext) as k:
+                prog_id, _ = winreg.QueryValueEx(k, "")
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, prog_id + r"\shell\open\command") as k:
+                cmd, _ = winreg.QueryValueEx(k, "")
+        except OSError:
+            continue
+        m = re.match(r'^"([^"]+)"|^(\S+)', cmd.strip())
+        exe = (m.group(1) or m.group(2)) if m else ""
+        if exe and os.path.exists(exe):
+            return exe
+    return None
 
 
 def _windows_launch_in_active_session(argv):
@@ -725,7 +780,9 @@ def launch_gui_app(argv, env=None, fallback=None):
     if os.name == 'nt' and argv:
         _windows_launch_in_active_session(argv)
         return
-    raise OSError("no graphical desktop available")
+    if os.name == 'nt':
+        raise OSError(f"no graphical desktop available (server is in Windows session {_windows_session_id()})")
+    raise OSError("no graphical desktop available (DISPLAY is not set)")
 
 # --- Subprocess execution background thread ---
 
@@ -2257,21 +2314,22 @@ class WtsHTTPRequestHandler(BaseHTTPRequestHandler):
                         
                         if is_pcap:
                             if os.name == 'nt':
-                                ws_paths = [
-                                    r"C:\Program Files\Wireshark\Wireshark.exe",
-                                    r"C:\Program Files (x86)\Wireshark\Wireshark.exe"
-                                ]
-                                ws_exe = next((wp for wp in ws_paths if os.path.exists(wp)), None)
-                                try:
-                                    launch_gui_app([ws_exe, p] if ws_exe else None, env=env,
-                                                   fallback=lambda: os.startfile(p))
-                                    response_data = {
-                                        "success": True,
-                                        "message": "Opened in Wireshark" if ws_exe else "Opened with system default",
-                                    }
-                                except Exception as e:
-                                    logger.error(f"Failed to open capture {p}: {e}")
-                                    response_data = {"error": f"Failed to open the capture: {e}"}
+                                ws_exe = _windows_find_wireshark()
+                                if ws_exe:
+                                    try:
+                                        launch_gui_app([ws_exe, p], env=env)
+                                        response_data = {"success": True, "message": "Opened in Wireshark"}
+                                    except Exception as e:
+                                        logger.error(f"Failed to open capture {p}: {e}")
+                                        response_data = {"error": f"Failed to open the capture: {e}"}
+                                elif _has_desktop():
+                                    try:
+                                        os.startfile(p)
+                                        response_data = {"success": True, "message": "Opened with system default"}
+                                    except Exception as e:
+                                        response_data = {"error": f"Wireshark not found and system failed to open: {e}"}
+                                else:
+                                    response_data = {"error": "Wireshark was not found on the server machine"}
                             else:
                                 if shutil.which("wireshark"):
                                     cmd = ["wireshark", p]
