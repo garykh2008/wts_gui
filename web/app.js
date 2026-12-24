@@ -27,6 +27,9 @@ const state = {
     // Live per-test-case run progress
     runOrder: [],
     runStatusMap: {},
+    runStatusRaw: {},
+    // Bumped when a new run starts, so a stale result-scan loop can bail out.
+    runSeq: 0,
     execRunning: false,
     currentTheme: 'dark',
     activeTab: 'config',
@@ -80,16 +83,17 @@ const API_BASE = '';
 
 // Helper API Fetcher
 async function apiFetch(path, options = {}) {
+    const { quiet, ...fetchOptions } = options;
     try {
         const url = `${API_BASE}${path}`;
-        const response = await fetch(url, options);
+        const response = await fetch(url, fetchOptions);
         if (!response.ok) {
             throw new Error(`HTTP error! status: ${response.status}`);
         }
         return await response.json();
     } catch (e) {
         console.error(`API Fetch Error (${path}):`, e);
-        showNotification(`Error: ${e.message}`, 'red');
+        if (!quiet) showNotification(`Error: ${e.message}`, 'red');
         return { error: e.message };
     }
 }
@@ -1730,6 +1734,8 @@ document.getElementById('start-testing-btn').addEventListener('click', async () 
         // Initialize live per-case progress and switch to the Progress view.
         state.runOrder = tests.slice();
         state.runStatusMap = {};
+        state.runStatusRaw = {};
+        state.runSeq++;
         state.execRunning = true;
         setTerminalInputEnabled(true);
         renderLiveProgress();
@@ -1787,9 +1793,9 @@ function startConsoleOutputSSE() {
         // Run finished: refresh final per-case statuses (no more "running").
         state.execRunning = false;
         setTerminalInputEnabled(false);
-        scanAnalyticsData(true); // silent scan
-        syncExecStatsFromLogs();
         renderLiveProgress();
+        scanAnalyticsData(true); // silent scan
+        refreshRunResults();
     });
     
     testRunEventSource.onerror = (err) => {
@@ -1799,15 +1805,23 @@ function startConsoleOutputSSE() {
     };
 }
 
-async function syncExecStatsFromLogs() {
-    if (!state.configPath || state.selectedTests.size === 0) return;
-    
+// Monotonic scan id: only the newest /api/results response may write state, so
+// an older response landing late cannot repaint finished cases as pending.
+let execScanSeq = 0;
+
+async function syncExecStatsFromLogs({ quiet = false } = {}) {
+    if (!state.configPath || state.selectedTests.size === 0) return { ok: true, complete: true };
+
+    const seq = ++execScanSeq;
     // Use All: results are filtered by the selected set below, and a run may
     // mix AP and STA cases regardless of the analytics role selector.
     const url = `/api/results?role=All&currentRunOnly=true&path=${encodeURIComponent(state.configPath)}`;
-    
-    const res = await apiFetch(url);
-    if (!res || !res.results) return;
+
+    const res = await apiFetch(url, { quiet });
+    if (seq !== execScanSeq) return { ok: true, superseded: true };
+    if (!res || res.error || !res.results) {
+        return { ok: false, error: (res && res.error) || 'malformed /api/results response' };
+    }
 
     const selectedSet = state.selectedTests;
     let passCount = 0;
@@ -1815,14 +1829,18 @@ async function syncExecStatsFromLogs() {
 
     // Per-case status for this run, used by the live progress view.
     const map = {};
+    const raw = {};
     res.results.forEach(item => {
-        if (selectedSet.has(item.case) && (item.status === 'PASS' || item.status === 'FAIL')) {
+        if (!selectedSet.has(item.case)) return;
+        raw[item.case] = item.status;
+        if (item.status === 'PASS' || item.status === 'FAIL') {
             map[item.case] = { status: item.status, logFolder: item.logFolder };
             if (item.status === 'PASS') passCount++;
             else failCount++;
         }
     });
     state.runStatusMap = map;
+    state.runStatusRaw = raw;
 
     state.execStats.pass = passCount;
     state.execStats.fail = failCount;
@@ -1831,6 +1849,38 @@ async function syncExecStatsFromLogs() {
     document.getElementById('exec-stat-fail').innerText = failCount;
     updateProgressMetrics();
     renderLiveProgress();
+    return { ok: true, complete: Object.keys(map).length >= selectedSet.size };
+}
+
+// The result files can trail the runner's exit, and a remote link can drop the
+// odd request, so keep re-scanning until every case has a verdict.
+async function refreshRunResults() {
+    const runSeq = state.runSeq;
+    const delays = [0, 1500, 4000, 8000];
+    let lastError = null;
+
+    for (const delay of delays) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        if (state.runSeq !== runSeq || state.execRunning) return;
+
+        const out = await syncExecStatsFromLogs({ quiet: true });
+        if (state.runSeq !== runSeq || state.execRunning) return;
+        if (out.superseded) return;
+        lastError = out.ok ? null : out.error;
+        if (out.ok && out.complete) return;
+    }
+
+    if (lastError) {
+        showNotification(`Result scan failed: ${lastError}`, 'red');
+        terminalNotice(`[System] Result scan failed: ${lastError}`);
+        return;
+    }
+    const raw = state.runStatusRaw || {};
+    const missing = (state.runOrder.length ? state.runOrder : Array.from(state.selectedTests))
+        .filter(tc => !state.runStatusMap[tc]);
+    if (missing.length) {
+        terminalNotice(`[System] No PASS/FAIL recorded for: ${missing.map(tc => `${tc} (${raw[tc] || 'no record'})`).join(', ')}`);
+    }
 }
 
 // ---- Live per-test-case progress (Execution tab) ----
@@ -1914,7 +1964,7 @@ function noteRunnerLine(line) {
         || FAIL_RESULT_RE.test(line)
         || line.includes('Update Finished..')
         || line.includes('Stopping FTP server')) {
-        syncExecStatsFromLogs();
+        syncExecStatsFromLogs({ quiet: true });
     }
 }
 
