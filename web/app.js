@@ -343,7 +343,12 @@ async function checkBackendStatus() {
             
             // Load config details
             await loadConfigDetails();
+            // Exclusions must be known before the checklist renders, or excluded
+            // cases show up until the Exclusions dialog is saved once.
+            await loadExclusionsRegistry();
             await loadXmlSpecs();
+        } else {
+            await loadExclusionsRegistry();
         }
         
         if (res.settings) {
@@ -380,9 +385,6 @@ async function checkBackendStatus() {
                 return cd.toISOString().split('T')[0];
             })();
         }
-        
-        // Load default exclusions
-        await loadExclusionsRegistry();
         
         // Load TMS Config
         await loadTmsConfig();
@@ -3497,18 +3499,20 @@ function renderFsEntries(drives, entries) {
     lucide.createIcons();
 }
 
-function confirmFsFileSelection() {
+async function confirmFsFileSelection() {
     if (!state.fsBrowserSelectedFile) return;
-    
+
     state.configPath = state.fsBrowserSelectedFile;
     document.getElementById('current-config-path').innerText = state.configPath;
     document.getElementById('current-config-path').title = state.configPath;
-    
+
     closeModal('file-browser-modal');
     showNotification(`Selected config path: ${state.configPath}`, 'green');
 
-    loadConfigDetails();
-    loadXmlSpecs();
+    // Serialised so /api/exclude resolves against the newly selected config.
+    await loadConfigDetails();
+    await loadExclusionsRegistry();
+    await loadXmlSpecs();
     updatePresetButtons();
 }
 
