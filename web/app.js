@@ -1832,10 +1832,21 @@ async function syncExecStatsFromLogs({ quiet = false } = {}) {
     const raw = {};
     res.results.forEach(item => {
         if (!selectedSet.has(item.case)) return;
-        raw[item.case] = item.status;
-        if (item.status === 'PASS' || item.status === 'FAIL') {
-            map[item.case] = { status: item.status, logFolder: item.logFolder };
-            if (item.status === 'PASS') passCount++;
+        // A case on the exclusions list reports "Not Support" even after it was
+        // run; currentRunOnly scopes history to this run's folders, so fall back
+        // to the latest recorded verdict.
+        const latest = item.history && item.history[0];
+        let verdict = (item.status === 'PASS' || item.status === 'FAIL') ? item.status : null;
+        if (!verdict && latest && (latest.result === 'PASS' || latest.result === 'FAIL')) {
+            verdict = latest.result;
+        }
+        raw[item.case] = verdict || item.status;
+        if (verdict) {
+            map[item.case] = {
+                status: verdict,
+                logFolder: item.logFolder || (latest && latest.folder) || ''
+            };
+            if (verdict === 'PASS') passCount++;
             else failCount++;
         }
     });
